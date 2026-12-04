@@ -1,0 +1,169 @@
+#pragma once
+#include "common.hpp"
+#include "config.hpp"
+#include <QPointer>
+#include <QTimer>
+#include <QList>
+#include <QPair>
+#include <QStringList>
+#include <memory>
+#include <ctime>
+
+class SettingsDialog;
+struct SigCtx;
+
+class Controller {
+public:
+	enum class State { Stopped, Starting, Active, Stopping, RestartPending };
+
+	static Controller &get();
+
+	void init(); // module load: read config
+	void onFrontendEvent(enum obs_frontend_event ev);
+	void shutdown(); // idempotent
+
+	const Config &config() const { return cfg_; }
+	void applyConfig(const Config &c);
+	void persist();
+
+	// state of the main instant replay (RestartPending while it stops for a restart)
+	State state() const;
+	bool outputOn() const { return slotOn(S_MAIN); }
+	void toggleBuffer(const char *why);
+	void saveReplay(const char *why);
+	void saveQuick(const char *why);
+	void toggleRecording();
+	void takeScreenshot();
+	bool recordingOn() const { return slotOn(S_REC); }
+	bool recordingBusy() const { return slots_[S_REC].st != State::Stopped; }
+
+	// status for the GUI
+	QString stateText() const;
+	QString recordingText() const;
+	QString pendingNotice() const;
+	QStringList perfLines() const;
+	QString currentGameName() const;
+	QString encoderName() const;
+	QString lastClip() const { return last_clip_; }
+	QList<QPair<QString, QString>> availableEncoders() const; // id, friendly name
+	QList<QPair<QString, QString>> monitorChoices() const;    // id, name
+	QString currentMonitorId() const;
+	QString hotkeyText(int idx) const;
+	static int hotkeyCount();
+	static QString hotkeyDesc(int idx);
+
+	// returns an error message for the user, or empty on success / deferred
+	QString setCanvasToMonitor(int fps);
+
+	void showDialog();
+	void notifyStatus();
+
+private:
+	struct Hooked {
+		bool on = false;
+		QString exe, title, cls;
+	};
+
+	enum Slot { S_MAIN = 0, S_QUICK = 1, S_REC = 2, S_COUNT = 3 };
+	struct OutSlot {
+		obs_output_t *out = nullptr;
+		State st = State::Stopped; // Stopped / Starting / Active / Stopping only
+		int gen = 0;
+		std::unique_ptr<SigCtx> sig;
+		time_t started = 0;
+		QString path; // recording target file
+		QString name; // recording game/desktop name
+	};
+	bool slotOn(int i) const { return slots_[i].st == State::Starting || slots_[i].st == State::Active; }
+	bool replayBusy() const { return slots_[S_MAIN].st != State::Stopped || slots_[S_QUICK].st != State::Stopped; }
+	bool anyOut() const { return replayBusy() || recordingBusy(); }
+
+	// output lifecycle
+	QString effectiveEncoder() const;
+	bool ensureEncoders();
+	void releaseEncodersIfIdle();
+	bool createAndStart(int i, const QString &why);
+	void destroySlot(int i);
+	void startReplay(const QString &why);
+	void stopReplay(const QString &why);
+	void stopSlot(int i, const QString &why);
+	void requestRestart(const QString &why);
+	void startRecording();
+	void onOutputStarted(int i, int gen);
+	void onOutputStopped(int i, int gen, int code, const QString &err);
+	void afterSlotStopped();
+	void onReplaySaved(int slot, const QString &path);
+	void onScreenshotTaken();
+	void logPerf(const char *when) const;
+	int trackCount() const;
+	void applyAudioRouting();
+	void applyGameCaptureSettings();
+	void applySystemSettings();
+	void fail(const QString &title, const QString &detail = QString());
+	QString targetDir(const QString &name) const;
+	QString uniquePath(const QString &dir, const QString &base, const QString &ext) const;
+	QString moveToLibrary(const QString &path, const QString &name, const QString &suffix, bool always);
+
+	// trigger / game logic
+	bool isExcluded(const QString &exe) const;
+	bool gameActive() const { return hooked_.on && !isExcluded(hooked_.exe); }
+	QString effectiveTrigger() const;
+	void applyVisibility(const QString &reason);
+	void applyTrigger(const QString &reason, bool settingsChanged);
+	void onGameStateChanged(const QString &reason);
+	void setHooked(bool on, const QString &exe, const QString &title, const QString &cls);
+	void queryHooked();
+	void scheduleGrace();
+	void cancelGrace(const QString &why);
+	void graceElapsed();
+
+	// scene
+	void setup();
+	bool setupScene();
+	void ensureMonitor();
+	void fitAll();
+	void teardownScene();
+
+	static void hookedCb(void *data, calldata_t *cd);
+	static void unhookedCb(void *data, calldata_t *cd);
+	static void outStartCb(void *data, calldata_t *cd);
+	static void outStopCb(void *data, calldata_t *cd);
+	static void outSavedCb(void *data, calldata_t *cd);
+	void registerHotkeys();
+	void onHotkey(int idx);
+	QString clipName(int seconds) const;
+	static QString friendlyName(const QString &title, const QString &exe);
+
+	Config cfg_;
+	State state_ = State::Stopped;
+	bool loaded_ = false, setup_done_ = false, shut_ = false;
+	bool restart_after_stop_ = false;
+	bool pending_enc_ = false; // encoder changes waiting for the recording to stop
+	std::function<void()> after_stop_;
+
+	OutSlot slots_[S_COUNT];
+	QTimer wd_[S_COUNT];
+	obs_encoder_t *venc_ = nullptr;
+	obs_encoder_t *aenc_[3] = {nullptr, nullptr, nullptr};
+	QString active_encoder_;
+	QString last_clip_, last_rec_;
+	bool overlay_ready_ = false;
+	QTimer grace_timer_;
+	bool screenshot_pending_ = false;
+	qint64 screenshot_req_ms_ = 0;
+
+	obs_source_t *game_src_ = nullptr;
+	obs_source_t *desk_src_ = nullptr;
+	obs_sceneitem_t *desk_item_ = nullptr;
+	obs_sceneitem_t *game_item_ = nullptr;
+	signal_handler_t *game_sh_ = nullptr;
+	Hooked hooked_;
+	QString last_game_;
+	time_t last_game_time_ = 0;
+	int last_vis_ = -1;
+	obs_hotkey_id hk_ids_[5] = {OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID,
+				    OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
+	obs_data_t *saved_hotkeys_ = nullptr; // loaded config root (for hotkey bindings)
+	bool hotkeys_registered_ = false;
+	QPointer<SettingsDialog> dialog_;
+};

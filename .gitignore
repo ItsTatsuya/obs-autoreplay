@@ -1,0 +1,16 @@
+# downloaded / generated dependencies (scripts/setup-deps.ps1)
+.deps/
+
+# build output
+build/
+installer/Output/
+*.exe
+*.pdb
+*.obj
+*.ilk
+
+# local test artefacts (may contain desktop screenshots)
+plugin/tools/overlay-test/shots/
+*.log
+*.png
+!docs/**/*.png
