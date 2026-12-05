@@ -1,0 +1,1592 @@
+#include "settings_page.hpp"
+#include "controller.hpp"
+#include "overlay.hpp"
+#include "sound.hpp"
+#include <QAbstractButton>
+#include <QAbstractSpinBox>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDesktopServices>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QEvent>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QKeyEvent>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QPalette>
+#include <QProcess>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QScrollArea>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QSpinBox>
+#include <QStandardItemModel>
+#include <QTimer>
+#include <QToolButton>
+#include <QUrl>
+#include <QVBoxLayout>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+namespace {
+
+const char *kGreen = "#3fb950";
+const char *kGrey = "#8b949e";
+const char *kAmber = "#d29922";
+const char *kRed = "#da3633";
+
+void openFolder(const QString &dir)
+{
+	QDir().mkpath(dir);
+	QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+}
+
+QLabel *mutedLabel(const QString &text = QString(), bool wrap = false)
+{
+	auto *l = new QLabel(text);
+	l->setProperty("muted", true);
+	l->setWordWrap(wrap);
+	l->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	return l;
+}
+
+// Combos must be able to shrink so nothing needs horizontal scrolling.
+void tame(QComboBox *cb)
+{
+	cb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	cb->setMinimumContentsLength(6);
+	cb->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+}
+
+// A duration in seconds shown the way people say it: "5 min", "4 min 30 s", "45 s".
+// Typing "4:30", "5" (minutes), "90 s" or "2 min 15 s" all work.
+class DurationSpinBox : public QSpinBox {
+public:
+	DurationSpinBox(int lo, int hi, int step)
+	{
+		setRange(lo, hi);
+		setSingleStep(step);
+	}
+
+protected:
+	QString textFromValue(int v) const override
+	{
+		const int m = v / 60, sec = v % 60;
+		if (m == 0)
+			return QString("%1 s").arg(sec);
+		if (sec == 0)
+			return QString("%1 min").arg(m);
+		return QString("%1 min %2 s").arg(m).arg(sec);
+	}
+	int valueFromText(const QString &text) const override
+	{
+		bool ok = false;
+		int v = parse(text, &ok);
+		return ok ? v : value();
+	}
+	QValidator::State validate(QString &text, int &) const override
+	{
+		bool ok = false;
+		int v = parse(text, &ok);
+		if (!ok)
+			return text.trimmed().isEmpty() ? QValidator::Intermediate
+			       : QRegularExpression(R"(^[0-9\s:minsec]*$)").match(text.toLower()).hasMatch()
+				       ? QValidator::Intermediate
+				       : QValidator::Invalid;
+		return v >= minimum() && v <= maximum() ? QValidator::Acceptable : QValidator::Intermediate;
+	}
+
+private:
+	static int parse(const QString &raw, bool *ok)
+	{
+		const QString t = raw.trimmed().toLower();
+		*ok = false;
+		QRegularExpressionMatch m;
+		if ((m = QRegularExpression(R"(^(\d+)\s*:\s*(\d{1,2})$)").match(t)).hasMatch()) { // m:ss
+			*ok = true;
+			return m.captured(1).toInt() * 60 + m.captured(2).toInt();
+		}
+		if ((m = QRegularExpression(R"(^(\d+)$)").match(t)).hasMatch()) { // bare number = minutes
+			*ok = true;
+			return m.captured(1).toInt() * 60;
+		}
+		m = QRegularExpression(R"(^(?:(\d+)\s*m(?:in)?)?\s*(?:(\d+)\s*s(?:ec)?)?$)").match(t);
+		if (m.hasMatch() && (!m.captured(1).isEmpty() || !m.captured(2).isEmpty())) {
+			*ok = true;
+			return m.captured(1).toInt() * 60 + m.captured(2).toInt();
+		}
+		return 0;
+	}
+};
+
+// Scrolling the page must never change a value: combos, spin boxes and sliders only take the mouse wheel once
+// they have been clicked (focused); otherwise the wheel event goes on to the scroll area.
+class WheelGuard : public QObject {
+public:
+	using QObject::QObject;
+	bool eventFilter(QObject *o, QEvent *e) override
+	{
+		if (e->type() == QEvent::Wheel) {
+			auto *w = static_cast<QWidget *>(o);
+			if (!w->hasFocus()) {
+				e->ignore(); // propagates to the parent (the scroll area)
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
+void guardWheel(QObject *guard, QWidget *root)
+{
+	for (QWidget *w : root->findChildren<QWidget *>())
+		if (qobject_cast<QComboBox *>(w) || qobject_cast<QAbstractSpinBox *>(w) || qobject_cast<QSlider *>(w)) {
+			w->setFocusPolicy(Qt::StrongFocus);
+			w->installEventFilter(guard); // installing twice is harmless
+		}
+}
+
+QSpinBox *newSpin(int lo, int hi, int step, const QString &suffix)
+{
+	auto *s = new QSpinBox;
+	s->setRange(lo, hi);
+	s->setSingleStep(step);
+	s->setSuffix(suffix);
+	return s;
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ hotkey capture box
+
+// A click-to-record hotkey field. While recording it polls the physical key state (GetAsyncKeyState) instead of
+// relying on key events, so combinations that another program grabs system-wide (ShadowPlay, Discord, ...) can
+// still be recorded. Esc cancels, Backspace / Delete clears; the first non-modifier key completes the combo.
+class HotkeyEdit : public QLineEdit {
+public:
+	std::function<void(const HotkeyCombo &)> onCaptured;
+
+	HotkeyEdit()
+	{
+		setReadOnly(true);
+		setPlaceholderText("Not set");
+		setCursor(Qt::PointingHandCursor);
+		setContextMenuPolicy(Qt::NoContextMenu);
+		setToolTip("Click, then press the keys. Esc cancels, Backspace clears.");
+		setProperty("noDirty", true);
+		poll_.setInterval(10);
+		QObject::connect(&poll_, &QTimer::timeout, [this] { tick(); });
+	}
+	~HotkeyEdit() override { release(); }
+
+	void setCombo(const HotkeyCombo &c)
+	{
+		combo_ = c;
+		if (st_ != St::Capturing)
+			showCombo();
+	}
+	HotkeyCombo combo() const { return combo_; }
+	void setByUser(const HotkeyCombo &c)
+	{
+		setCombo(c);
+		if (onCaptured)
+			onCaptured(c);
+	}
+
+protected:
+	void mousePressEvent(QMouseEvent *e) override
+	{
+		e->accept();
+		if (e->button() == Qt::LeftButton && st_ != St::Capturing) {
+			setFocus(Qt::MouseFocusReason);
+			start();
+		}
+	}
+	void mouseDoubleClickEvent(QMouseEvent *e) override { e->accept(); }
+	void mouseMoveEvent(QMouseEvent *e) override { e->accept(); }
+	void keyPressEvent(QKeyEvent *e) override
+	{
+		if (st_ != St::Idle) { // keys belong to the capture (and to its tail until they are released)
+			e->accept();
+			return;
+		}
+		switch (e->key()) {
+		case Qt::Key_Return:
+		case Qt::Key_Enter:
+		case Qt::Key_Space:
+			start();
+			e->accept();
+			return;
+		case Qt::Key_Backspace:
+		case Qt::Key_Delete:
+			setByUser(HotkeyCombo());
+			e->accept();
+			return;
+		default:
+			e->ignore(); // Esc, Tab etc. behave as usual
+		}
+	}
+	void keyReleaseEvent(QKeyEvent *e) override
+	{
+		if (st_ != St::Idle)
+			e->accept();
+		else
+			QLineEdit::keyReleaseEvent(e);
+	}
+	bool event(QEvent *e) override
+	{
+		// keep dialog shortcuts / mnemonics (Alt+A = Apply ...) from firing while keys are being recorded
+		if (e->type() == QEvent::ShortcutOverride && st_ != St::Idle) {
+			e->accept();
+			return true;
+		}
+		return QLineEdit::event(e);
+	}
+	bool focusNextPrevChild(bool next) override { return st_ == St::Idle ? QLineEdit::focusNextPrevChild(next) : false; }
+	void focusOutEvent(QFocusEvent *e) override
+	{
+		QLineEdit::focusOutEvent(e);
+		if (st_ == St::Capturing)
+			finish(false, HotkeyCombo());
+	}
+	void hideEvent(QHideEvent *e) override
+	{
+		QLineEdit::hideEvent(e);
+		if (st_ != St::Idle) {
+			if (st_ == St::Capturing)
+				showCombo();
+			release();
+		}
+	}
+
+private:
+	enum class St { Idle, Capturing, Draining };
+
+	static bool isDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+	static bool skipVk(int vk)
+	{
+		return vk == VK_LBUTTON || vk == VK_RBUTTON || (vk >= VK_SHIFT && vk <= VK_MENU) ||
+		       (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_LWIN || vk == VK_RWIN || vk == VK_PACKET;
+	}
+
+	void start()
+	{
+		for (int vk = 1; vk < 256; vk++)
+			prev_[vk] = !skipVk(vk) && isDown(vk);
+		st_ = St::Capturing;
+		clock_.start();
+		Controller::get().setHotkeysSuspended(true);
+		setStyleSheet("QLineEdit { border: 1px solid palette(highlight); }");
+		setText(QString::fromUtf8("Press keys…"));
+		poll_.start();
+	}
+	void finish(bool accept, const HotkeyCombo &c)
+	{
+		st_ = St::Draining; // swallow the key events still queued for this combo until everything is released
+		clock_.start();
+		setStyleSheet(QString());
+		if (accept)
+			setByUser(c);
+		else
+			showCombo();
+	}
+	void release()
+	{
+		poll_.stop();
+		st_ = St::Idle;
+		setStyleSheet(QString());
+		Controller::get().setHotkeysSuspended(false);
+	}
+	void showCombo() { setText(Controller::comboText(combo_)); }
+
+	void tick()
+	{
+		bool any = false;
+		bool now[256] = {};
+		for (int vk = 1; vk < 256; vk++) {
+			if (vk == VK_LBUTTON || vk == VK_RBUTTON)
+				continue;
+			now[vk] = isDown(vk);
+			any = any || now[vk];
+		}
+		if (st_ == St::Draining) {
+			if (!any || clock_.elapsed() > 3000)
+				release();
+			return;
+		}
+		if (clock_.elapsed() > 15000) {
+			finish(false, HotkeyCombo());
+			return;
+		}
+		const bool ctrl = now[VK_CONTROL], alt = now[VK_MENU], shift = now[VK_SHIFT], win = now[VK_LWIN] || now[VK_RWIN];
+		const bool mods = ctrl || alt || shift || win;
+		for (int vk = 1; vk < 256; vk++) {
+			if (skipVk(vk) || !now[vk] || prev_[vk])
+				continue;
+			if (vk == VK_ESCAPE && !mods) {
+				finish(false, HotkeyCombo());
+				return;
+			}
+			if ((vk == VK_BACK || vk == VK_DELETE) && !mods) {
+				finish(true, HotkeyCombo());
+				return;
+			}
+			HotkeyCombo c = Controller::comboFromVirtualKey(vk, ctrl, alt, shift, win);
+			if (!c.isEmpty()) {
+				finish(true, c);
+				return;
+			}
+		}
+		for (int vk = 1; vk < 256; vk++)
+			if (!skipVk(vk))
+				prev_[vk] = now[vk];
+		// live preview of the modifiers held so far
+		QStringList p;
+		if (ctrl)
+			p << "Ctrl";
+		if (alt)
+			p << "Alt";
+		if (shift)
+			p << "Shift";
+		if (win)
+			p << "Win";
+		const QString t = p.isEmpty() ? QString::fromUtf8("Press keys…") : p.join("+") + QString::fromUtf8("+…");
+		if (text() != t)
+			setText(t);
+	}
+
+	HotkeyCombo combo_;
+	St st_ = St::Idle;
+	bool prev_[256] = {};
+	QTimer poll_;
+	QElapsedTimer clock_;
+};
+
+// ------------------------------------------------------------------ form helpers
+
+QGroupBox *SettingsPage::addGroup(QVBoxLayout *page, const QString &title)
+{
+	auto *g = new QGroupBox(title);
+	new QVBoxLayout(g);
+	page->addWidget(g);
+	return g;
+}
+
+QFormLayout *SettingsPage::addForm(QGroupBox *g)
+{
+	auto *f = new QFormLayout;
+	f->setRowWrapPolicy(QFormLayout::DontWrapRows);
+	f->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+	f->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+	f->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+	static_cast<QVBoxLayout *>(g->layout())->addLayout(f);
+	forms_ << f;
+	return f;
+}
+
+void SettingsPage::addRow(QFormLayout *f, const QString &label, QWidget *field)
+{
+	// OBS's own settings pages use labels without a trailing colon
+	QString l = label;
+	if (l.endsWith(':'))
+		l.chop(1);
+	f->addRow(l, field);
+	rowForm_.insert(field, f);
+}
+
+void SettingsPage::addRow(QFormLayout *f, QWidget *field)
+{
+	f->addRow(QString(), field);
+	rowForm_.insert(field, f);
+}
+
+void SettingsPage::showRow(QWidget *field, bool on)
+{
+	if (QFormLayout *f = rowForm_.value(field))
+		f->setRowVisible(field, on);
+}
+
+void SettingsPage::equalizeLabels()
+{
+	int w = 0;
+	for (QFormLayout *f : forms_)
+		for (int r = 0; r < f->rowCount(); r++)
+			if (QLayoutItem *it = f->itemAt(r, QFormLayout::LabelRole))
+				if (it->widget())
+					w = qMax(w, it->widget()->sizeHint().width());
+	// One label column for the whole page, right-aligned and vertically centred on its field; fields fill
+	// the width, exactly like OBS's own pages.
+	for (QFormLayout *f : forms_)
+		for (int r = 0; r < f->rowCount(); r++) {
+			QWidget *field = nullptr;
+			if (QLayoutItem *fi = f->itemAt(r, QFormLayout::FieldRole))
+				field = fi->widget();
+			QLayoutItem *it = f->itemAt(r, QFormLayout::LabelRole);
+			auto *lbl = it ? qobject_cast<QLabel *>(it->widget()) : nullptr;
+			if (!lbl)
+				continue;
+			lbl->setMinimumWidth(w);
+			int fh = field ? field->sizeHint().height() : 0;
+			if (fh > 48) {
+				// tall field (list, multi-line text): label sits level with its first line
+				lbl->setAlignment(Qt::AlignRight | Qt::AlignTop);
+				lbl->setContentsMargins(0, 6, 0, 0);
+				lbl->setMinimumHeight(fh);
+			} else {
+				lbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+				lbl->setMinimumHeight(fh);
+			}
+		}
+}
+
+// ------------------------------------------------------------------ construction
+
+SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent)
+{
+	setObjectName("arPage");
+	auto *outer = new QVBoxLayout(this);
+	outer->setContentsMargins(0, 0, 0, 0);
+	auto *sa = new QScrollArea;
+	sa->setWidgetResizable(true);
+	sa->setFrameShape(QFrame::NoFrame);
+	sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	auto *body = new QWidget;
+	auto *lay = new QVBoxLayout(body);
+	lay->setContentsMargins(9, 0, 9, 0);
+	lay->setSpacing(10);
+	sa->setWidget(body);
+	outer->addWidget(sa);
+
+	// everything technical lives in a collapsed "Advanced" section below the everyday settings
+	advanced_ = new QWidget;
+	auto *adv = new QVBoxLayout(advanced_);
+	adv->setContentsMargins(0, 0, 0, 0);
+	adv->setSpacing(10);
+
+	buildStatus(lay);
+	buildInstantReplay(lay);
+	buildClips(lay);
+	buildVideo(lay, adv);
+	buildNotifications(lay);
+	buildHotkeys(lay);
+	buildAudio(adv);
+	buildInputs(adv);
+	buildAdvanced(adv);
+
+	static bool advOpen = false; // remembered while OBS runs
+	btnAdvanced_ = new QToolButton;
+	btnAdvanced_->setText("Advanced settings");
+	btnAdvanced_->setCheckable(true);
+	btnAdvanced_->setAutoRaise(true);
+	btnAdvanced_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	btnAdvanced_->setCursor(Qt::PointingHandCursor);
+	auto syncAdv = [this](bool on) {
+		advOpen = on;
+		btnAdvanced_->setArrowType(on ? Qt::DownArrow : Qt::RightArrow);
+		advanced_->setVisible(on);
+	};
+	connect(btnAdvanced_, &QToolButton::toggled, this, syncAdv);
+	btnAdvanced_->setChecked(advOpen);
+	syncAdv(advOpen);
+	lay->addWidget(btnAdvanced_, 0, Qt::AlignLeft);
+	lay->addWidget(advanced_);
+	lay->addStretch(1);
+
+	setStyleSheet(R"(
+QListWidget#arExcluded { border: 1px solid palette(mid); border-radius: 4px; }
+QToolButton#arTrack { border: 1px solid palette(mid); border-radius: 3px; padding: 1px; min-width: 18px; }
+QToolButton#arTrack:checked { background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); }
+)");
+
+	for (auto *cb : body->findChildren<QComboBox *>())
+		if (!cb->property("noDirty").toBool())
+			tame(cb);
+	equalizeLabels();
+	hookDirty(body);
+	auto *guard = new WheelGuard(this);
+	guard->setObjectName("arWheelGuard");
+	guardWheel(guard, body);
+
+	timer_ = new QTimer(this);
+	timer_->setInterval(1000);
+	connect(timer_, &QTimer::timeout, this, [this] { refreshStatus(); });
+
+	reloadFromConfig();
+	applyMuted();
+}
+
+void SettingsPage::buildStatus(QVBoxLayout *page)
+{
+	QGroupBox *g = addGroup(page, "Status");
+	statusBox_ = g;
+	auto *v = static_cast<QVBoxLayout *>(g->layout());
+	v->setSpacing(6);
+
+	auto *row1 = new QHBoxLayout;
+	row1->setSpacing(8);
+	lblDot_ = new QLabel;
+	lblDot_->setFixedSize(10, 10);
+	lblState_ = new QLabel;
+	QFont f = lblState_->font();
+	f.setBold(true);
+	lblState_->setFont(f);
+	lblGame_ = mutedLabel(QString(), false);
+	lblRec_ = new QLabel;
+	lblRec_->hide();
+	row1->addWidget(lblDot_, 0, Qt::AlignVCenter);
+	row1->addWidget(lblState_);
+	row1->addWidget(lblGame_, 1);
+	row1->addWidget(lblRec_, 0, Qt::AlignVCenter);
+	v->addLayout(row1);
+
+	lblClip_ = mutedLabel();
+	lblClip_->setTextFormat(Qt::RichText);
+	lblClip_->setTextInteractionFlags(Qt::TextBrowserInteraction);
+	connect(lblClip_, &QLabel::linkActivated, this, [](const QString &) {
+		QString clip = Controller::get().lastClip();
+		if (!clip.isEmpty())
+			QProcess::startDetached("explorer.exe", {"/select,", QDir::toNativeSeparators(clip)});
+	});
+	lblPending_ = new QLabel;
+	lblPending_->setWordWrap(true);
+	lblPending_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	lblPending_->setStyleSheet(QString("color: %1;").arg(kAmber));
+	lblPending_->hide();
+	v->addWidget(lblClip_);
+	v->addWidget(lblPending_);
+}
+
+void SettingsPage::buildInstantReplay(QVBoxLayout *page)
+{
+	QFormLayout *f = addForm(addGroup(page, "Instant Replay"));
+	cmbTrigger_ = new QComboBox;
+	cmbTrigger_->addItem("When OBS starts", "obs_start");
+	cmbTrigger_->addItem("When a game launches", "game_launch");
+	cmbTrigger_->addItem("Manual only", "manual");
+	cmbMode_ = new QComboBox;
+	cmbMode_->addItem("Game and desktop (auto switch)", "game_and_desktop");
+	cmbMode_->addItem("Game only", "game_only");
+	cmbMode_->addItem("Desktop only", "desktop_only");
+	cmbMode_->setItemData(1, "Runs only while a game is hooked", Qt::ToolTipRole);
+	cmbMonitor_ = new QComboBox;
+	spnSeconds_ = new DurationSpinBox(10, 3600, 30);
+	chkStopExit_ = new QCheckBox("Stop when the game exits");
+	spnGrace_ = newSpin(0, 3600, 1, " s");
+	chkQuick_ = new QCheckBox("Enable quick clip");
+	chkQuick_->setToolTip("A shorter buffer, saved with its own hotkey");
+	spnQuick_ = new DurationSpinBox(5, 600, 5);
+	addRow(f, "Start instant replay:", cmbTrigger_);
+	addRow(f, "Capture mode:", cmbMode_);
+	addRow(f, "Desktop monitor:", cmbMonitor_);
+	addRow(f, "Replay length:", spnSeconds_);
+	// checkbox + its value on one line, the value only while the checkbox is on
+	auto inlineRow = [](QCheckBox *chk, QLabel *lbl, QSpinBox *sp) {
+		auto *w = new QWidget;
+		auto *h = new QHBoxLayout(w);
+		h->setContentsMargins(0, 0, 0, 0);
+		h->setSpacing(8);
+		h->addWidget(chk);
+		h->addSpacing(6);
+		h->addWidget(lbl);
+		h->addWidget(sp);
+		h->addStretch(1);
+		sp->setFixedWidth(140);
+		return w;
+	};
+	lblGraceAfter_ = new QLabel("after");
+	lblQuickLen_ = new QLabel("length");
+	addRow(f, inlineRow(chkStopExit_, lblGraceAfter_, spnGrace_));
+	addRow(f, inlineRow(chkQuick_, lblQuickLen_, spnQuick_));
+
+	connect(chkStopExit_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
+	connect(cmbMode_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
+	connect(cmbTrigger_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
+	connect(chkQuick_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
+}
+
+void SettingsPage::buildClips(QVBoxLayout *page)
+{
+	QFormLayout *f = addForm(addGroup(page, "Clips"));
+	edtDir_ = new QLineEdit;
+	auto *btnBrowse = new QPushButton("Browse");
+	auto *btnOpen = new QPushButton("Open");
+	btnOpen->setToolTip("Open the output folder in Explorer");
+	auto *wDir = new QWidget;
+	auto *h = new QHBoxLayout(wDir);
+	h->setContentsMargins(0, 0, 0, 0);
+	h->addWidget(edtDir_, 1);
+	h->addWidget(btnBrowse);
+	h->addWidget(btnOpen);
+	connect(btnBrowse, &QPushButton::clicked, this, [this] {
+		QString d = QFileDialog::getExistingDirectory(this, "Output folder", edtDir_->text());
+		if (!d.isEmpty()) {
+			edtDir_->setText(QDir::toNativeSeparators(d));
+			markDirty();
+		}
+	});
+	connect(btnOpen, &QPushButton::clicked, this, [this] { openFolder(edtDir_->text()); });
+	chkRename_ = new QCheckBox("Rename clips after the game");
+	chkRename_->setToolTip("<Game> YYYY.MM.DD - HH.MM.SS");
+	chkPerGame_ = new QCheckBox("Per-game folders");
+	chkPerGame_->setToolTip("<output folder>\\<Game>\\");
+	addRow(f, "Output folder:", wDir);
+	addRow(f, chkRename_);
+	addRow(f, chkPerGame_);
+}
+
+void SettingsPage::buildVideo(QVBoxLayout *page, QVBoxLayout *adv)
+{
+	QFormLayout *f = addForm(addGroup(page, "Video"));
+	QFormLayout *fa = addForm(addGroup(adv, "Encoding"));
+	cmbEncoder_ = new QComboBox;
+	for (auto &e : Controller::get().availableEncoders())
+		cmbEncoder_->addItem(e.second, e.first);
+	cmbPreset_ = new QComboBox;
+	cmbPreset_->addItem("Balanced", "balanced");
+	cmbPreset_->addItem("High", "high");
+	cmbPreset_->addItem("Ultra", "ultra");
+	cmbPreset_->addItem("Custom", "custom");
+	cmbRate_ = new QComboBox;
+	cmbRate_->addItem("Constant quality (CQP)", "cqp");
+	cmbRate_->addItem("Variable bitrate (VBR)", "vbr");
+	sldQuality_ = new QSlider(Qt::Horizontal);
+	sldQuality_->setRange(14, 30);
+	lblQuality_ = new QLabel;
+	lblQuality_->setMinimumWidth(110);
+	wQuality_ = new QWidget;
+	{
+		auto *h = new QHBoxLayout(wQuality_);
+		h->setContentsMargins(0, 0, 0, 0);
+		h->addWidget(sldQuality_, 1);
+		h->addWidget(lblQuality_);
+	}
+	spnTarget_ = newSpin(1, 500, 1, " Mbps");
+	spnMax_ = newSpin(1, 500, 1, " Mbps");
+	cmbNvPreset_ = new QComboBox;
+	for (const char *p : {"p3", "p4", "p5", "p6", "p7"})
+		cmbNvPreset_->addItem(QString("%1%2").arg(p).arg(QString(p) == "p3" ? " (fastest)" : QString(p) == "p7" ? " (best quality)" : ""), p);
+	cmbScale_ = new QComboBox;
+	cmbScale_->addItem("Canvas resolution", "canvas");
+	cmbScale_->addItem("1440p", "1440");
+	cmbScale_->addItem("1080p", "1080");
+	cmbScale_->addItem("720p", "720");
+	auto *btnCanvas = new QPushButton("Match canvas to monitor");
+	cmbFps_ = new QComboBox;
+	cmbFps_->setProperty("noDirty", true);
+	for (int fps : {30, 60, 120, 144})
+		cmbFps_->addItem(QString("%1 fps").arg(fps), fps);
+	cmbFps_->setCurrentIndex(cmbFps_->findData(60));
+	auto *wCanvas = new QWidget;
+	{
+		auto *h = new QHBoxLayout(wCanvas);
+		h->setContentsMargins(0, 0, 0, 0);
+		h->addWidget(btnCanvas);
+		h->addWidget(cmbFps_);
+		h->addStretch(1);
+	}
+	cmbFps_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+	connect(btnCanvas, &QPushButton::clicked, this, [this] {
+		QString err = Controller::get().setCanvasToMonitor(cmbFps_->currentData().toInt());
+		if (!err.isEmpty())
+			QMessageBox::warning(this, "AutoReplay", err);
+	});
+	spnMb_ = newSpin(100, 32000, 100, " MB");
+	spnMb_->setToolTip("Upper limit for the replay buffer in RAM");
+	addRow(f, "Quality:", cmbPreset_);
+	addRow(f, "Rate control:", cmbRate_);
+	addRow(f, "Quality (CQP):", wQuality_);
+	addRow(f, "Target bitrate:", spnTarget_);
+	addRow(f, "Max bitrate:", spnMax_);
+	addRow(f, "NVENC preset:", cmbNvPreset_);
+	addRow(fa, "Encoder:", cmbEncoder_);
+	addRow(fa, "Output resolution:", cmbScale_);
+	addRow(fa, "Canvas:", wCanvas);
+	addRow(fa, "Max memory:", spnMb_);
+
+	connect(sldQuality_, &QSlider::valueChanged, this, [this](int) {
+		updateQualityLabel();
+		syncPresetCombo();
+	});
+	connect(cmbNvPreset_, &QComboBox::currentIndexChanged, this, [this](int) { syncPresetCombo(); });
+	connect(cmbRate_, &QComboBox::currentIndexChanged, this, [this](int) {
+		syncPresetCombo();
+		updateVisibility();
+	});
+	connect(cmbEncoder_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
+	connect(cmbPreset_, &QComboBox::activated, this, [this](int) {
+		QString p = cmbPreset_->currentData().toString();
+		if (p == "custom") {
+			customForced_ = true;
+			updateVisibility();
+			markDirty();
+			return;
+		}
+		customForced_ = false;
+		int q = p == "balanced" ? 23 : p == "high" ? 20 : 16;
+		QString nv = p == "balanced" ? "p4" : p == "high" ? "p5" : "p6";
+		cmbRate_->setCurrentIndex(cmbRate_->findData("cqp"));
+		sldQuality_->setValue(q);
+		selectCombo(cmbNvPreset_, nv);
+		syncPresetCombo();
+		updateVisibility();
+		markDirty();
+	});
+}
+
+void SettingsPage::buildAudio(QVBoxLayout *page)
+{
+	QFormLayout *f = addForm(addGroup(page, "Audio"));
+	cmbAudio_ = new QComboBox;
+	for (int b : {128, 160, 192, 256, 320})
+		cmbAudio_->addItem(QString("%1 kbps").arg(b), b);
+	spnTracks_ = newSpin(1, 6, 1, QString());
+	addRow(f, "Audio bitrate:", cmbAudio_);
+	addRow(f, "Audio tracks:", spnTracks_);
+	for (int i = 0; i < 6; i++) {
+		edtTrack_[i] = new QLineEdit;
+		edtTrack_[i]->setPlaceholderText(QString("Track %1").arg(i + 1));
+		addRow(f, QString("Track %1 name:").arg(i + 1), edtTrack_[i]);
+		connect(edtTrack_[i], &QLineEdit::textChanged, this, [this] { updateTrackUi(); });
+	}
+	addRow(f, mutedLabel("Track 1 is what video players play by default. Extra tracks are for editing."));
+	connect(spnTracks_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this] { updateTrackUi(); });
+}
+
+void SettingsPage::buildInputs(QVBoxLayout *page)
+{
+	QGroupBox *g = addGroup(page, "Audio Inputs");
+	auto *v = static_cast<QVBoxLayout *>(g->layout());
+	v->addWidget(mutedLabel("Choose which tracks each input is recorded on."));
+	inputsGrid_ = new QGridLayout;
+	inputsGrid_->setHorizontalSpacing(8);
+	inputsGrid_->setVerticalSpacing(6);
+	const int stretch[6] = {0, 2, 2, 3, 0, 0};
+	const char *titles[6] = {"", "Name", "Source", "Device / app", "Tracks", ""};
+	for (int c = 0; c < 6; c++) {
+		inputsGrid_->setColumnStretch(c, stretch[c]);
+		auto *l = mutedLabel(titles[c], false);
+		inputHeaders_ << l;
+		inputsGrid_->addWidget(l, 0, c);
+	}
+	v->addLayout(inputsGrid_);
+	auto *btnAdd = new QPushButton("Add input");
+	v->addWidget(btnAdd, 0, Qt::AlignLeft);
+	connect(btnAdd, &QPushButton::clicked, this, [this] {
+		AudioInput a;
+		a.name = "Audio input";
+		a.type = "output_device";
+		a.tracks = 1;
+		addInputRow(a);
+		updateTrackUi();
+		markDirty();
+	});
+}
+
+void SettingsPage::buildNotifications(QVBoxLayout *page)
+{
+	QFormLayout *f = addForm(addGroup(page, "Notifications"));
+	chkOverlay_ = new QCheckBox("Show a pop-up when a clip is saved");
+	cmbCorner_ = new QComboBox;
+	cmbCorner_->addItem("Top left", 0);
+	cmbCorner_->addItem("Top right", 1);
+	cmbCorner_->addItem("Bottom left", 2);
+	cmbCorner_->addItem("Bottom right", 3);
+
+	// Sound: style combo + preview button
+	cmbSound_ = new QComboBox;
+	cmbSound_->addItem("Chime", "chime");
+	cmbSound_->addItem("Pop", "pop");
+	cmbSound_->addItem("Windows sound", "system");
+	cmbSound_->addItem("Off", "off");
+	auto *btnPlay = new QPushButton("Play");
+	btnPlay->setToolTip("Preview the sound");
+	wSound_ = new QWidget;
+	{
+		auto *h = new QHBoxLayout(wSound_);
+		h->setContentsMargins(0, 0, 0, 0);
+		h->setSpacing(6);
+		h->addWidget(cmbSound_, 1);
+		h->addWidget(btnPlay);
+	}
+	// Volume: slider + percentage
+	sldVolume_ = new QSlider(Qt::Horizontal);
+	sldVolume_->setRange(0, 100);
+	sldVolume_->setSingleStep(5);
+	sldVolume_->setPageStep(10);
+	lblVolume_ = new QLabel;
+	lblVolume_->setMinimumWidth(40);
+	wVolume_ = new QWidget;
+	{
+		auto *h = new QHBoxLayout(wVolume_);
+		h->setContentsMargins(0, 0, 0, 0);
+		h->setSpacing(10);
+		h->addWidget(sldVolume_, 1);
+		h->addWidget(lblVolume_);
+	}
+	auto *btnTest = new QPushButton("Test notification");
+	btnTest->setToolTip("Shows the pop-up and plays the sound with the settings above (before Apply)");
+	auto *wTest = new QWidget;
+	{
+		auto *h = new QHBoxLayout(wTest);
+		h->setContentsMargins(0, 0, 0, 0);
+		h->addWidget(btnTest);
+		h->addStretch(1);
+	}
+
+	addRow(f, chkOverlay_);
+	addRow(f, "Position:", cmbCorner_);
+	addRow(f, "Sound:", wSound_);
+	addRow(f, "Volume:", wVolume_);
+	addRow(f, wTest);
+
+	connect(chkOverlay_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
+	connect(cmbSound_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
+	connect(sldVolume_, &QSlider::valueChanged, this, [this](int v) { lblVolume_->setText(QString("%1%").arg(v)); });
+	connect(sldVolume_, &QSlider::sliderReleased, this, [this] { previewSound(); });
+	connect(btnPlay, &QPushButton::clicked, this, [this] { previewSound(); });
+	connect(btnTest, &QPushButton::clicked, this, [this] {
+		previewSound();
+		if (!chkOverlay_->isChecked())
+			return;
+		// show the pop-up where the (unsaved) position says, then restore the applied settings
+		Overlay::setEnabled(true);
+		Overlay::setCorner((Overlay::Corner)cmbCorner_->currentData().toInt());
+		Overlay::notify(Overlay::Kind::Clip, "Saved the last 5 min");
+		QTimer::singleShot(4000, [] {
+			const Config &c = Controller::get().config();
+			Overlay::setEnabled(c.overlay_enabled);
+			Overlay::setCorner((Overlay::Corner)qBound(0, c.overlay_corner, 3));
+		});
+	});
+}
+
+void SettingsPage::buildHotkeys(QVBoxLayout *page)
+{
+	QFormLayout *f = addForm(addGroup(page, "Hotkeys"));
+	for (int i = 0; i < HK; i++) {
+		auto *e = new HotkeyEdit;
+		hkEdit_[i] = e;
+		auto *clr = new QToolButton;
+		clr->setText(QString::fromUtf8("✕"));
+		clr->setAutoRaise(true);
+		clr->setToolTip("Clear");
+		clr->setFocusPolicy(Qt::NoFocus);
+		hkRow_[i] = new QWidget;
+		auto *h = new QHBoxLayout(hkRow_[i]);
+		h->setContentsMargins(0, 0, 0, 0);
+		h->setSpacing(4);
+		h->addWidget(e, 1);
+		h->addWidget(clr);
+		e->onCaptured = [this, i](const HotkeyCombo &c) { onHotkeyCaptured(i, c); };
+		connect(clr, &QToolButton::clicked, this, [e] { e->setByUser(HotkeyCombo()); });
+		QString name = Controller::hotkeyDesc(i).replace("AutoReplay: ", "");
+		addRow(f, name, hkRow_[i]);
+	}
+	lblHkNote_ = mutedLabel(QString(), true);
+	addRow(f, lblHkNote_);
+	showRow(lblHkNote_, false);
+}
+
+void SettingsPage::onHotkeyCaptured(int idx, const HotkeyCombo &c)
+{
+	QString note;
+	if (!c.isEmpty())
+		for (int j = 0; j < HK; j++)
+			if (j != idx && hkEdit_[j]->combo() == c) {
+				hkEdit_[j]->setCombo(HotkeyCombo());
+				note = QString("%1 was taken from \"%2\".")
+					       .arg(Controller::comboText(c), Controller::hotkeyDesc(j).replace("AutoReplay: ", ""));
+			}
+	lblHkNote_->setText(note);
+	showRow(lblHkNote_, !note.isEmpty());
+	markDirty();
+}
+
+void SettingsPage::buildAdvanced(QVBoxLayout *page)
+{
+	QFormLayout *f = addForm(addGroup(page, "Other"));
+	cmbPriority_ = new QComboBox;
+	cmbPriority_->addItem("Normal", "normal");
+	cmbPriority_->addItem("Above normal", "above_normal");
+	cmbPriority_->addItem("High", "high");
+	chkSwitch_ = new QCheckBox("Switch to the AutoReplay scene on startup");
+
+	auto *wEx = new QWidget;
+	auto *vEx = new QVBoxLayout(wEx);
+	vEx->setContentsMargins(0, 0, 0, 0);
+	vEx->setSpacing(6);
+	lstExcluded_ = new QListWidget;
+	lstExcluded_->setObjectName("arExcluded");
+	lstExcluded_->setFixedHeight(120);
+	lstExcluded_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+	vEx->addWidget(lstExcluded_);
+	auto *rowEx = new QHBoxLayout;
+	auto *btnAdd = new QPushButton(QString::fromUtf8("Add…"));
+	auto *btnRem = new QPushButton("Remove");
+	rowEx->addWidget(btnAdd);
+	rowEx->addWidget(btnRem);
+	rowEx->addStretch(1);
+	vEx->addLayout(rowEx);
+	vEx->addWidget(mutedLabel("Apps in this list are never treated as a game."));
+	connect(btnAdd, &QPushButton::clicked, this, [this] {
+		bool ok = false;
+		QString t = QInputDialog::getText(this, "Add excluded app", "Executable name (e.g. game.exe):",
+						  QLineEdit::Normal, "", &ok)
+				    .trimmed();
+		if (!ok || t.isEmpty())
+			return;
+		if (!t.contains('.'))
+			t += ".exe";
+		t = t.toLower();
+		if (lstExcluded_->findItems(t, Qt::MatchFixedString).isEmpty()) {
+			lstExcluded_->addItem(t);
+			markDirty();
+		}
+	});
+	connect(btnRem, &QPushButton::clicked, this, [this] {
+		if (lstExcluded_->selectedItems().isEmpty())
+			return;
+		qDeleteAll(lstExcluded_->selectedItems());
+		markDirty();
+	});
+
+	lblPerf_ = mutedLabel("-");
+	addRow(f, "Process priority:", cmbPriority_);
+	addRow(f, chkSwitch_);
+	addRow(f, "Excluded apps:", wEx);
+	addRow(f, "Performance:", lblPerf_);
+}
+
+// ------------------------------------------------------------------ dirty tracking / look
+
+void SettingsPage::hookDirty(QWidget *root)
+{
+	auto mark = [this] { markDirty(); };
+	QList<QWidget *> all = root->findChildren<QWidget *>();
+	all.prepend(root);
+	for (QWidget *w : all) {
+		if (w->property("noDirty").toBool())
+			continue;
+		if (auto *cb = qobject_cast<QComboBox *>(w)) {
+			connect(cb, &QComboBox::currentIndexChanged, this, mark);
+			connect(cb, &QComboBox::currentTextChanged, this, mark);
+		} else if (auto *ck = qobject_cast<QCheckBox *>(w)) {
+			connect(ck, &QAbstractButton::toggled, this, mark);
+		} else if (auto *tb = qobject_cast<QToolButton *>(w)) {
+			if (tb->isCheckable())
+				connect(tb, &QAbstractButton::toggled, this, mark);
+		} else if (auto *sp = qobject_cast<QSpinBox *>(w)) {
+			connect(sp, QOverload<int>::of(&QSpinBox::valueChanged), this, mark);
+		} else if (auto *sl = qobject_cast<QSlider *>(w)) {
+			connect(sl, &QSlider::valueChanged, this, mark);
+		} else if (auto *le = qobject_cast<QLineEdit *>(w)) {
+			connect(le, &QLineEdit::textEdited, this, mark);
+		}
+	}
+}
+
+void SettingsPage::markDirty()
+{
+	if (loading_)
+		return;
+	setDirty(true);
+}
+
+void SettingsPage::setDirty(bool d)
+{
+	bool was = dirty_;
+	dirty_ = d;
+	if (d && !was && onDirty)
+		onDirty();
+}
+
+void SettingsPage::discard()
+{
+	dirty_ = false;
+}
+
+void SettingsPage::applyMuted()
+{
+	QColor a = palette().color(QPalette::WindowText);
+	QColor b = palette().color(QPalette::Window);
+	QColor m((a.red() * 6 + b.red() * 4) / 10, (a.green() * 6 + b.green() * 4) / 10, (a.blue() * 6 + b.blue() * 4) / 10);
+	for (QLabel *l : findChildren<QLabel *>())
+		if (l->property("muted").toBool()) {
+			l->setStyleSheet(QString("color: %1;").arg(m.name()));
+		}
+}
+
+void SettingsPage::changeEvent(QEvent *e)
+{
+	QWidget::changeEvent(e);
+	if (e->type() == QEvent::PaletteChange)
+		applyMuted();
+}
+
+// ------------------------------------------------------------------ helpers
+
+void SettingsPage::selectCombo(QComboBox *cb, const QString &data)
+{
+	int i = cb->findData(data);
+	if (i >= 0)
+		cb->setCurrentIndex(i);
+}
+
+void SettingsPage::updateQualityLabel()
+{
+	lblQuality_->setText(QString("%1  (lower = better)").arg(sldQuality_->value()));
+}
+
+void SettingsPage::updateVisibility()
+{
+	// "stop when the game exits" only applies when replay is started by a game (Game only implies that)
+	const QString trig = cmbTrigger_->currentData().toString();
+	const bool byGame = trig == "game_launch" || (trig != "manual" && cmbMode_->currentData().toString() == "game_only");
+	showRow(chkStopExit_->parentWidget(), byGame);
+	lblGraceAfter_->setVisible(chkStopExit_->isChecked());
+	spnGrace_->setVisible(chkStopExit_->isChecked());
+	showRow(cmbMonitor_, multiMonitor_ && cmbMode_->currentData().toString() != "game_only");
+	lblQuickLen_->setVisible(chkQuick_->isChecked());
+	spnQuick_->setVisible(chkQuick_->isChecked());
+	showRow(cmbCorner_, chkOverlay_->isChecked());
+	const QString snd = cmbSound_->currentData().toString();
+	showRow(wVolume_, snd == "chime" || snd == "pop");
+	showRow(hkRow_[HK_QUICK], chkQuick_->isChecked());
+
+	bool custom = cmbPreset_->currentData().toString() == "custom";
+	bool vbr = cmbRate_->currentData().toString() == "vbr";
+	bool nv = cmbEncoder_->currentData().toString().startsWith("obs_nvenc");
+	showRow(cmbRate_, custom);
+	showRow(wQuality_, custom && !vbr);
+	showRow(spnTarget_, custom && vbr);
+	showRow(spnMax_, custom && vbr);
+	showRow(cmbNvPreset_, custom && nv);
+}
+
+void SettingsPage::syncPresetCombo()
+{
+	QString key = "custom";
+	if (!customForced_ && cmbRate_->currentData().toString() == "cqp") {
+		int q = sldQuality_->value();
+		QString nv = cmbNvPreset_->currentData().toString();
+		if (q == 23 && nv == "p4")
+			key = "balanced";
+		else if (q == 20 && nv == "p5")
+			key = "high";
+		else if (q == 16 && nv == "p6")
+			key = "ultra";
+	}
+	int i = cmbPreset_->findData(key);
+	if (i >= 0 && i != cmbPreset_->currentIndex()) {
+		QSignalBlocker b(cmbPreset_);
+		cmbPreset_->setCurrentIndex(i);
+	}
+	updateVisibility();
+}
+
+// ------------------------------------------------------------------ config round trip
+
+void SettingsPage::reloadFromConfig()
+{
+	loading_ = true;
+	customForced_ = false;
+	Controller &c = Controller::get();
+	const Config &cfg = c.config();
+	selectCombo(cmbTrigger_, cfg.start_trigger);
+	selectCombo(cmbMode_, cfg.capture_mode);
+	chkStopExit_->setChecked(cfg.stop_on_game_exit);
+	spnGrace_->setValue(cfg.stop_grace_sec);
+	chkSwitch_->setChecked(cfg.switch_scene);
+
+	cmbMonitor_->clear();
+	for (auto &m : c.monitorChoices())
+		cmbMonitor_->addItem(m.second, m.first);
+	selectCombo(cmbMonitor_, cfg.monitor_id.isEmpty() ? c.currentMonitorId() : cfg.monitor_id);
+	multiMonitor_ = cmbMonitor_->count() > 1;
+	for (int i = 0; i < HK; i++) {
+		hkLoaded_[i] = c.hotkeyCombo(i);
+		hkEdit_[i]->setCombo(hkLoaded_[i]);
+	}
+	lblHkNote_->clear();
+	showRow(lblHkNote_, false);
+
+	edtDir_->setText(cfg.output_dir);
+	chkRename_->setChecked(cfg.rename_clips);
+	selectCombo(cmbSound_, cfg.notify_sound);
+	sldVolume_->setValue(cfg.notify_volume);
+	lblVolume_->setText(QString("%1%").arg(cfg.notify_volume));
+	chkPerGame_->setChecked(cfg.per_game_folders);
+
+	selectCombo(cmbEncoder_, cfg.encoder);
+	selectCombo(cmbRate_, cfg.rate_mode);
+	sldQuality_->setValue(cfg.quality);
+	updateQualityLabel();
+	spnTarget_->setValue(cfg.target_mbps);
+	spnMax_->setValue(cfg.max_mbps);
+	selectCombo(cmbNvPreset_, cfg.nvenc_preset);
+	if (cmbNvPreset_->findData(cfg.nvenc_preset) < 0) {
+		cmbNvPreset_->addItem(cfg.nvenc_preset, cfg.nvenc_preset);
+		selectCombo(cmbNvPreset_, cfg.nvenc_preset);
+	}
+	selectCombo(cmbScale_, cfg.output_scale);
+	syncPresetCombo();
+	chkQuick_->setChecked(cfg.quick_enabled);
+	spnQuick_->setValue(cfg.quick_seconds);
+	choiceCache_.clear();
+	spnTracks_->setValue(cfg.trackCount());
+	for (int i = 0; i < 6; i++)
+		edtTrack_[i]->setText(i < cfg.track_names.size() ? cfg.track_names[i] : QString());
+	for (InputCard &k : cards_)
+		destroyCard(k, false);
+	cards_.clear();
+	for (const AudioInput &a : cfg.audio_inputs)
+		addInputRow(a);
+	relayoutInputs();
+	updateTrackUi();
+	chkOverlay_->setChecked(cfg.overlay_enabled);
+	{
+		int ci = cmbCorner_->findData(cfg.overlay_corner);
+		if (ci >= 0)
+			cmbCorner_->setCurrentIndex(ci);
+	}
+	selectCombo(cmbPriority_, cfg.process_priority);
+	spnSeconds_->setValue(cfg.replay_seconds);
+	spnMb_->setValue(cfg.replay_max_mb);
+	int ai = cmbAudio_->findData(cfg.audio_bitrate);
+	if (ai >= 0)
+		cmbAudio_->setCurrentIndex(ai);
+
+	lstExcluded_->clear();
+	lstExcluded_->addItems(cfg.excludedList());
+	loading_ = false;
+	setDirty(false);
+	updateVisibility();
+	refreshStatus();
+}
+
+Config SettingsPage::collect() const
+{
+	Config c = Controller::get().config();
+	c.start_trigger = cmbTrigger_->currentData().toString();
+	c.capture_mode = cmbMode_->currentData().toString();
+	c.stop_on_game_exit = chkStopExit_->isChecked();
+	c.stop_grace_sec = spnGrace_->value();
+	c.switch_scene = chkSwitch_->isChecked();
+	if (cmbMonitor_->count() > 0)
+		c.monitor_id = cmbMonitor_->currentData().toString();
+	c.output_dir = edtDir_->text().trimmed().isEmpty() ? Config::defaultOutputDir() : edtDir_->text().trimmed();
+	c.rename_clips = chkRename_->isChecked();
+	c.notify_sound = cmbSound_->currentData().toString();
+	c.notify_volume = sldVolume_->value();
+	c.save_sound = c.notify_sound != "off";
+	if (cmbEncoder_->count() > 0)
+		c.encoder = cmbEncoder_->currentData().toString();
+	c.quality = sldQuality_->value();
+	c.rate_mode = cmbRate_->currentData().toString();
+	c.target_mbps = spnTarget_->value();
+	c.max_mbps = qMax(spnMax_->value(), spnTarget_->value());
+	c.nvenc_preset = cmbNvPreset_->currentData().toString();
+	c.output_scale = cmbScale_->currentData().toString();
+	c.per_game_folders = chkPerGame_->isChecked();
+	c.quick_enabled = chkQuick_->isChecked();
+	c.quick_seconds = spnQuick_->value();
+	c.track_names.clear();
+	for (int i = 0; i < spnTracks_->value(); i++) {
+		QString n = edtTrack_[i]->text().trimmed();
+		c.track_names << (n.isEmpty() ? QString("Track %1").arg(i + 1) : n);
+	}
+	c.audio_inputs = collectInputs();
+	c.overlay_enabled = chkOverlay_->isChecked();
+	c.overlay_corner = cmbCorner_->currentData().toInt();
+	c.process_priority = cmbPriority_->currentData().toString();
+	c.replay_seconds = spnSeconds_->value();
+	c.replay_max_mb = spnMb_->value();
+	c.audio_bitrate = cmbAudio_->currentData().toInt();
+	QStringList ex;
+	for (int i = 0; i < lstExcluded_->count(); i++)
+		ex << lstExcluded_->item(i)->text();
+	c.excluded = ex.join(',');
+	return c;
+}
+
+void SettingsPage::applyNow()
+{
+	Controller &ctl = Controller::get();
+	for (int i = 0; i < HK; i++)
+		if (hkEdit_[i]->combo() != hkLoaded_[i])
+			ctl.setHotkeyCombo(i, hkEdit_[i]->combo());
+	ctl.applyConfig(collect()); // persists the hotkeys too
+	reloadFromConfig();
+}
+
+// ------------------------------------------------------------------ status
+
+void SettingsPage::refreshStatus()
+{
+	Controller &c = Controller::get();
+	QString txt, col;
+	switch (c.state()) {
+	case Controller::State::Active:
+		txt = "Instant Replay ON";
+		if (c.stateText().contains("quick", Qt::CaseInsensitive))
+			txt += " + quick clip";
+		col = kGreen;
+		break;
+	case Controller::State::Starting:
+		txt = QString::fromUtf8("Instant Replay starting…");
+		col = kAmber;
+		break;
+	case Controller::State::Stopping:
+		txt = QString::fromUtf8("Instant Replay stopping…");
+		col = kAmber;
+		break;
+	case Controller::State::RestartPending:
+		txt = QString::fromUtf8("Instant Replay restarting…");
+		col = kAmber;
+		break;
+	default:
+		txt = "Instant Replay OFF";
+		col = kGrey;
+		break;
+	}
+	lblState_->setText(txt);
+	if (col != dotColor_) {
+		dotColor_ = col;
+		lblDot_->setStyleSheet(QString("background: %1; border-radius: 5px;").arg(col));
+	}
+
+	QString chip;
+	if (c.recordingOn() || c.recordingBusy()) {
+		bool on = c.recordingOn();
+		QString t = c.recordingText();
+		if (t.startsWith("Recording "))
+			t = t.mid(10);
+		QString style = QString("QLabel { background: %1; color: white; border-radius: 8px; padding: 1px 8px; font-weight: bold; }")
+					.arg(on ? kRed : kAmber);
+		if (lblRec_->property("sty").toString() != style) {
+			lblRec_->setProperty("sty", style);
+			lblRec_->setStyleSheet(style);
+		}
+		chip = QString::fromUtf8("● REC %1").arg(t);
+	}
+	lblRec_->setText(chip);
+	lblRec_->setVisible(!chip.isEmpty());
+
+	lblGame_->setText(QString::fromUtf8("· Capturing: ") + c.currentGameName());
+	QString clip = c.lastClip();
+	lblClip_->setVisible(!clip.isEmpty());
+	if (!clip.isEmpty())
+		lblClip_->setText(QString("Last clip: <a href=\"clip\">%1</a>").arg(QFileInfo(clip).fileName().toHtmlEscaped()));
+	lblClip_->setToolTip(clip);
+	statusBox_->setToolTip("Encoder: " + c.encoderName());
+
+	QString pend = c.pendingNotice();
+	lblPending_->setText(pend);
+	lblPending_->setVisible(!pend.isEmpty());
+
+	lblPerf_->setText(c.perfLines().join(QString::fromUtf8("   ·   ")));
+}
+
+void SettingsPage::showEvent(QShowEvent *e)
+{
+	QWidget::showEvent(e);
+	applyMuted();
+	refreshStatus();
+	timer_->start();
+}
+
+void SettingsPage::hideEvent(QHideEvent *e)
+{
+	timer_->stop();
+	QWidget::hideEvent(e);
+}
+
+// ------------------------------------------------------------------ audio tracks / inputs
+
+static QString decodeWindowPart(QString s)
+{
+	return s.replace("#3A", ":").replace("#23", "#");
+}
+
+// (display name, value) pairs of a list property of an OBS source type. The Application list is reduced to
+// the executable names of the running windows.
+const SettingsPage::NameValueList &SettingsPage::sourceChoices(const QString &type)
+{
+	auto it = choiceCache_.find(type);
+	if (it != choiceCache_.end())
+		return it.value();
+	NameValueList out;
+	const char *id = type == "output_device" ? "wasapi_output_capture"
+			 : type == "input_device"  ? "wasapi_input_capture"
+						   : "wasapi_process_output_capture";
+	const char *prop = type == "app" ? "window" : "device_id";
+	if (obs_properties_t *ps = obs_get_source_properties(id)) {
+		if (obs_property_t *p = obs_properties_get(ps, prop)) {
+			size_t n = obs_property_list_item_count(p);
+			QStringList seen;
+			for (size_t i = 0; i < n; i++) {
+				const char *nm = obs_property_list_item_name(p, i);
+				const char *v = obs_property_list_item_string(p, i);
+				if (!v || !*v)
+					continue;
+				if (type == "app") {
+					QStringList parts = QString::fromUtf8(v).split(':');
+					if (parts.size() < 3)
+						continue;
+					QString exe = decodeWindowPart(parts[2]);
+					if (exe.isEmpty() || seen.contains(exe, Qt::CaseInsensitive))
+						continue;
+					seen << exe;
+					out.append({exe, exe});
+				} else {
+					out.append({QString::fromUtf8(nm ? nm : v), QString::fromUtf8(v)});
+				}
+			}
+		}
+		obs_properties_destroy(ps);
+	}
+	if (type == "app")
+		std::sort(out.begin(), out.end(), [](const QPair<QString, QString> &a, const QPair<QString, QString> &b) {
+			return a.first.compare(b.first, Qt::CaseInsensitive) < 0;
+		});
+	return choiceCache_.insert(type, out).value();
+}
+
+void SettingsPage::setupDeviceCombo(InputCard &k, const QString &type, const QString &current)
+{
+	QComboBox *cb = k.dev;
+	QSignalBlocker b(cb);
+	cb->clear();
+	bool dev = type == "output_device" || type == "input_device";
+	bool app = type == "app";
+	cb->setEditable(app);
+	cb->setVisible(dev || app); // desktop / mic / game have no device to pick: show a dash instead
+	k.dash->setVisible(!(dev || app));
+	if (app)
+		cb->setInsertPolicy(QComboBox::NoInsert);
+	if (!dev && !app)
+		return;
+	for (const auto &p : sourceChoices(type))
+		cb->addItem(p.first, p.second);
+	if (app) {
+		cb->setCurrentIndex(-1);
+		cb->setEditText(current);
+		cb->lineEdit()->setPlaceholderText("Executable, e.g. Spotify.exe");
+		return;
+	}
+	QString want = current.isEmpty() ? QString("default") : current;
+	int idx = cb->findData(want);
+	if (idx < 0) {
+		cb->addItem(want + " (not found)", want);
+		idx = cb->count() - 1;
+	}
+	cb->setCurrentIndex(idx);
+}
+
+void SettingsPage::addInputRow(const AudioInput &a)
+{
+	QWidget *host = inputsGrid_->parentWidget();
+	InputCard k;
+	k.enabled = new QCheckBox(host);
+	k.enabled->setToolTip("Enabled");
+	k.enabled->setChecked(a.enabled);
+	k.name = new QLineEdit(a.name, host);
+	k.name->setPlaceholderText("Name");
+	k.src = new QComboBox(host);
+	k.src->addItem("Desktop (OBS)", "obs_desktop");
+	k.src->addItem("Mic (OBS)", "obs_mic");
+	k.src->addItem("Game", "game");
+	k.src->addItem("Output device", "output_device");
+	k.src->addItem("Input device", "input_device");
+	k.src->addItem("Application", "app");
+	k.src->setItemData(0, "Desktop audio device set in OBS Settings > Audio", Qt::ToolTipRole);
+	k.src->setItemData(1, "Mic/aux device set in OBS Settings > Audio", Qt::ToolTipRole);
+	k.src->setItemData(2, "Sound of the captured game only", Qt::ToolTipRole);
+	k.src->setItemData(5, "One program, by its .exe name (it must have a window)", Qt::ToolTipRole);
+	k.src->setCurrentIndex(qMax(0, k.src->findData(a.type)));
+	k.dev = new QComboBox(host);
+	k.dash = mutedLabel(QString::fromUtf8("—"), false);
+	k.dash->setParent(host);
+	tame(k.src);
+	tame(k.dev);
+	setupDeviceCombo(k, k.src->currentData().toString(), a.device);
+
+	k.tracksW = new QWidget(host);
+	auto *th = new QHBoxLayout(k.tracksW);
+	th->setContentsMargins(0, 0, 0, 0);
+	th->setSpacing(3);
+	for (int i = 0; i < 6; i++) {
+		k.tr[i] = new QToolButton(k.tracksW);
+		k.tr[i]->setObjectName("arTrack");
+		k.tr[i]->setText(QString::number(i + 1));
+		k.tr[i]->setCheckable(true);
+		k.tr[i]->setChecked((a.tracks >> i) & 1);
+		k.tr[i]->setFixedSize(24, 24);
+		th->addWidget(k.tr[i]);
+	}
+	k.rm = new QToolButton(host);
+	k.rm->setAutoRaise(true);
+	k.rm->setText(QString::fromUtf8("✕"));
+	k.rm->setToolTip("Remove input");
+
+	QComboBox *src = k.src;
+	QToolButton *rm = k.rm;
+	connect(src, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, src] { onInputTypeChanged(src); });
+	connect(rm, &QToolButton::clicked, this, [this, rm] {
+		for (int i = 0; i < cards_.size(); i++)
+			if (cards_[i].rm == rm) {
+				InputCard dead = cards_.takeAt(i);
+				destroyCard(dead, true);
+				break;
+			}
+		relayoutInputs();
+		refreshSourceItems();
+		markDirty();
+	});
+	for (QWidget *w : {(QWidget *)k.enabled, (QWidget *)k.name, (QWidget *)k.src, (QWidget *)k.dev, k.tracksW})
+		hookDirty(w);
+	cards_.append(k);
+	relayoutInputs();
+	refreshSourceItems();
+}
+
+void SettingsPage::destroyCard(InputCard &k, bool later)
+{
+	QWidget *ws[] = {k.enabled, k.name, k.src, k.dev, k.dash, k.tracksW, k.rm};
+	for (QWidget *w : ws) {
+		inputsGrid_->removeWidget(w);
+		if (later) {
+			w->hide();
+			w->deleteLater();
+		} else {
+			delete w;
+		}
+	}
+}
+
+void SettingsPage::relayoutInputs()
+{
+	if (QObject *g = findChild<QObject *>("arWheelGuard"))
+		guardWheel(g, this); // input rows are created after construction
+	for (const InputCard &k : cards_)
+		for (QWidget *w : {(QWidget *)k.enabled, (QWidget *)k.name, (QWidget *)k.src, (QWidget *)k.dev,
+				   (QWidget *)k.dash, k.tracksW, (QWidget *)k.rm})
+			inputsGrid_->removeWidget(w);
+	for (int r = 0; r < cards_.size(); r++) {
+		const InputCard &k = cards_[r];
+		inputsGrid_->addWidget(k.enabled, r + 1, 0);
+		inputsGrid_->addWidget(k.name, r + 1, 1);
+		inputsGrid_->addWidget(k.src, r + 1, 2);
+		inputsGrid_->addWidget(k.dev, r + 1, 3);
+		inputsGrid_->addWidget(k.dash, r + 1, 3);
+		inputsGrid_->addWidget(k.tracksW, r + 1, 4);
+		inputsGrid_->addWidget(k.rm, r + 1, 5);
+	}
+	for (QLabel *l : inputHeaders_)
+		l->setVisible(!cards_.isEmpty());
+	updateDeviceColumn();
+}
+
+// The "Device / app" column is shown only when at least one input needs a device or app.
+void SettingsPage::updateDeviceColumn()
+{
+	auto needs = [](const QString &t) { return t == "output_device" || t == "input_device" || t == "app"; };
+	bool any = false;
+	for (const InputCard &k : cards_)
+		any = any || needs(k.src->currentData().toString());
+	inputsGrid_->setColumnStretch(3, any ? 3 : 0);
+	if (inputHeaders_.size() > 3)
+		inputHeaders_[3]->setVisible(any && !cards_.isEmpty());
+	for (const InputCard &k : cards_) {
+		bool n = needs(k.src->currentData().toString());
+		k.dev->setVisible(n);
+		k.dash->setVisible(any && !n);
+	}
+}
+
+void SettingsPage::onInputTypeChanged(QComboBox *src)
+{
+	for (InputCard &k : cards_)
+		if (k.src == src)
+			setupDeviceCombo(k, src->currentData().toString(), QString());
+	updateDeviceColumn();
+	refreshSourceItems();
+}
+
+// Desktop / microphone / game may exist once: disable them in the other rows' source lists.
+void SettingsPage::refreshSourceItems()
+{
+	QStringList used;
+	for (const InputCard &k : cards_)
+		used << k.src->currentData().toString();
+	for (const InputCard &k : cards_) {
+		auto *m = qobject_cast<QStandardItemModel *>(k.src->model());
+		if (!m)
+			continue;
+		QString mine = k.src->currentData().toString();
+		for (int i = 0; i < k.src->count(); i++) {
+			QString t = k.src->itemData(i).toString();
+			bool single = t == "obs_desktop" || t == "obs_mic" || t == "game";
+			bool free = !single || t == mine || !used.contains(t);
+			if (QStandardItem *it = m->item(i))
+				it->setEnabled(free);
+		}
+	}
+}
+
+void SettingsPage::updateTrackUi()
+{
+	int n = spnTracks_->value();
+	for (int i = 0; i < 6; i++) {
+		showRow(edtTrack_[i], i < n);
+		QString nm = edtTrack_[i]->text().trimmed();
+		QString tip = nm.isEmpty() ? QString("Track %1").arg(i + 1) : nm;
+		for (const InputCard &k : cards_) {
+			k.tr[i]->setVisible(i < n);
+			k.tr[i]->setToolTip(tip);
+		}
+	}
+}
+
+QList<AudioInput> SettingsPage::collectInputs() const
+{
+	QList<AudioInput> out;
+	uint32_t lim = (1u << spnTracks_->value()) - 1;
+	for (const InputCard &k : cards_) {
+		AudioInput a;
+		a.enabled = k.enabled->isChecked();
+		a.name = k.name->text().trimmed();
+		a.type = k.src->currentData().toString();
+		if (a.type == "app")
+			a.device = k.dev->currentText().trimmed();
+		else if (a.type == "output_device" || a.type == "input_device")
+			a.device = k.dev->currentData().toString();
+		for (int i = 0; i < 6; i++)
+			if (k.tr[i]->isChecked())
+				a.tracks |= 1u << i;
+		a.tracks &= lim;
+		if (a.name.isEmpty())
+			a.name = k.src->currentText();
+		out << a;
+	}
+	return out;
+}
+
+void SettingsPage::previewSound()
+{
+	Sound::play(cmbSound_->currentData().toString(), sldVolume_->value(), true);
+}

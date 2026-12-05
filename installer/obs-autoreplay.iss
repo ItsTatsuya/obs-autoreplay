@@ -1,11 +1,16 @@
 ; OBS AutoReplay installer (Inno Setup 6)
-#define MyAppVersion "2.0.0"
+; The version comes from plugin/CMakeLists.txt (build-installer.cmd passes /DMyAppVersion=...).
+#ifndef MyAppVersion
+  #define MyAppVersion "0.0.0"
+#endif
 
 [Setup]
 AppId={{7B3F2C1E-5A94-4D8B-9E26-C0A1F4D7B358}
 AppName=OBS AutoReplay
 AppVersion={#MyAppVersion}
-AppPublisher=OBS AutoReplay
+AppPublisher=ItsTatsuya
+AppPublisherURL=https://github.com/ItsTatsuya/obs-autoreplay
+AppSupportURL=https://github.com/ItsTatsuya/obs-autoreplay/issues
 DefaultDirName={commonappdata}\obs-studio\plugins\obs-autoreplay
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -114,7 +119,7 @@ begin
           RegQueryStringValue(HKLM32, 'SOFTWARE\OBS Studio', '', S)) then
   begin
     { With /SUPPRESSMSGBOXES the answer is No: a silent install aborts when OBS is missing. }
-    Result := SuppressibleMsgBox('OBS Studio was not found. Install OBS 30 or newer first.' + #13#10#13#10 +
+    Result := SuppressibleMsgBox('OBS Studio was not found. Install OBS Studio 33 or newer first.' + #13#10#13#10 +
                      'Continue installing anyway?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
   end;
 end;
