@@ -25,7 +25,7 @@ struct Config {
 	QString excluded;
 	QString output_dir;
 	bool rename_clips = true;
-	bool save_sound = true; // legacy (pre 2.5); migrated to notify_sound
+	bool save_sound = true; // older configs; migrated to notify_sound
 	QString notify_sound = "chime"; // chime | pop | system | off
 	int notify_volume = 70;            // 0..100
 	int replay_seconds = 300;
