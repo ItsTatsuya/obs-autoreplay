@@ -1,44 +1,158 @@
 # OBS AutoReplay
 
-A ShadowPlay-style instant replay plugin for OBS Studio 33 (Windows, x64).
+A ShadowPlay-style instant replay plugin for [OBS Studio](https://obsproject.com/) on Windows.
 
-- Always-on instant replay that records the game when one is fullscreen and the desktop otherwise. It switches by toggling source visibility, so the encoder never restarts.
-- One shared hardware encoder (NVENC, AMF, QuickSync or x264 fallback) feeds the 5-minute replay, a 30-second quick clip and full recording, so each extra output costs about nothing.
-- Clips are named after the game: `Deadlock 2026.12.04 - 19.22.56.mp4`. Per-game folders are optional.
-- Three audio tracks: full mix, game only (captured from the game process) and mic only.
-- Recording is crash-safe (hybrid MP4). Screenshots are supported.
-- The only on-screen notification is a small "replay saved" toast, which is hidden from capture.
-- Settings live under **Tools → AutoReplay Settings…** and apply live, with no OBS restart.
+Start OBS, play, and press a hotkey when something happens: the last few minutes are saved as a clip named after the game you are playing. No scene setup and no buttons to remember, and OBS does not need a restart when you change a setting.
 
-| Hotkey | Action |
+<p align="center">
+  <img src="docs/toast-clip.png" alt="The 'clip saved' notification" width="560">
+</p>
+
+## Features
+
+- **Always-on instant replay.** Its own replay buffer, separate from OBS's built-in one, starts with OBS, when a game launches, or only by hotkey.
+- **Game or desktop, automatically.** It records the fullscreen game while one is running and the desktop otherwise. Switching hides or shows a source, so the encoder never restarts and the buffer is never cut.
+- **Clips named after the game,** e.g. `Deadlock 2026.12.04 - 19.22.56.mp4`, with optional per-game folders.
+- **Quick clip.** A second, shorter buffer (30 s by default) with its own hotkey.
+- **One encoder for everything.** One hardware encoder (NVENC, AMF or Quick Sync, with x264 as a fallback) feeds the replay, the quick clip and full recordings, so extra outputs cost almost nothing.
+- **Recording and screenshots.** Recordings are crash-safe (hybrid MP4). Screenshots are named and filed like clips.
+- **Audio tracks.** Up to 6 named tracks; the names show up as track titles in the saved files. Any number of inputs can each go to any set of tracks: OBS desktop audio, OBS microphone, game audio (captured from the game process), any output or input device, or a single app such as Spotify or Discord.
+- **A quiet notification.** A small "clip saved" pop-up with an optional sound. The pop-up is hidden from screen capture, so it never shows up in your clips or stream.
+- **Settings inside OBS.** An **AutoReplay** page in OBS's own Settings window, including hotkey boxes that can record combinations other programs already use.
+
+<p align="center">
+  <img src="docs/settings.png" alt="The AutoReplay page in OBS Settings" width="720">
+</p>
+
+## Requirements
+
+- Windows 10 version 2004 or newer, or Windows 11 (64-bit)
+- OBS Studio 33 or newer (64-bit)
+- Recommended: an NVIDIA, AMD or Intel GPU with a hardware video encoder
+
+## Installation
+
+1. Close OBS.
+2. Download `obs-autoreplay-<version>-setup.exe` from the [Releases](https://github.com/ItsTatsuya/obs-autoreplay/releases) page and run it.
+3. Optional: keep **Start OBS automatically at Windows sign-in** checked. Setup then registers a scheduled task named "OBS AutoReplay" that starts OBS minimized to the tray, with administrator rights. An elevated OBS gets GPU scheduling priority, which keeps capture smooth when a game uses all of the GPU.
+4. Start OBS.
+
+The plugin is installed to `C:\ProgramData\obs-studio\plugins\obs-autoreplay\`. To uninstall it, use **Settings → Apps → Installed apps → OBS AutoReplay**, which also removes the autostart task.
+
+<details>
+<summary>Manual installation (without the installer)</summary>
+
+Copy the files so that you end up with:
+
+```
+C:\ProgramData\obs-studio\plugins\obs-autoreplay\bin\64bit\obs-autoreplay.dll
+C:\ProgramData\obs-studio\plugins\obs-autoreplay\data\locale\en-US.ini
+```
+</details>
+
+## Getting started
+
+On first start the plugin creates a scene named **AutoReplay** with two sources, *AR Game* (game capture of any fullscreen application) and *AR Desktop* (display capture). It switches OBS to that scene and starts the instant replay. The status line at the top of the settings page shows what is being captured.
+
+Press **Alt+F10** to save the last 5 minutes. A pop-up and a chime confirm the save, and the clip lands in `Videos\AutoReplay` (change the folder in the settings).
+
+Open the settings from **Tools → AutoReplay Settings…** or **File → Settings → AutoReplay**. Changes take effect with **Apply** or **OK**.
+
+## Hotkeys
+
+| Action | Default |
 |---|---|
-| Alt+F10 | Save instant replay |
-| Alt+F8 | Save quick clip (last 30 s) |
-| Alt+Shift+F10 | Instant replay on/off |
-| Alt+F9 | Start/stop recording |
-| Alt+F1 | Screenshot |
+| Save replay | Alt+F10 |
+| Save quick clip | Alt+F8 |
+| Instant replay on/off | Alt+Shift+F10 |
+| Start/stop recording | Alt+F9 |
+| Take screenshot | Alt+F1 |
 
-Turn off NVIDIA ShadowPlay's Instant Replay and overlay first, since it uses the same hotkeys.
+To change one, click its box on the AutoReplay settings page and press the new combination. Esc cancels; Backspace or ✕ clears it. The boxes read the physical keys, so combinations that another program (ShadowPlay, Discord, …) has already claimed can still be recorded. The same hotkeys also appear on OBS's own **Hotkeys** page under "AutoReplay: …".
 
-## Layout
+> [!IMPORTANT]
+> The defaults are the same as NVIDIA ShadowPlay's. If you still use the NVIDIA overlay, turn off its Instant Replay or change its hotkeys, otherwise both programs react to the same keys.
 
-```
-plugin/      C++/Qt plugin source (CMake) + build.cmd
-installer/   Inno Setup 6 script + build-installer.cmd
-scripts/     env.cmd (MSVC/CMake/Ninja), setup-deps.ps1 (OBS headers, import libs, Qt)
-deps/        hand-written obsconfig.h
-test/        testgame.cpp - fullscreen D3D11 window for game-capture tests
-legacy/      original Lua prototype
-```
+## Settings
 
-## Build
+The main page shows what most people need. Everything technical sits under **Advanced settings**.
 
-Requirements: Visual Studio 2022+ Build Tools (C++), CMake, Ninja, Git, OBS Studio 33.0.3 installed, and Inno Setup 6 for the installer.
+| Setting | What it does |
+|---|---|
+| **Start instant replay** | *When OBS starts*, *When a game launches* or *Manual only* (use the on/off hotkey). |
+| **Capture mode** | *Game and desktop* switches automatically. *Game only* runs the replay only while a game is running. *Desktop only* never captures games. |
+| **Desktop monitor** | Which monitor the desktop capture records (shown only with more than one monitor). |
+| **Replay length** | How much is kept, e.g. `5 min` or `90 s`. You can type `4:30`, `5` (minutes) or `2 min 15 s`. |
+| **Stop when the game exits** | Stops the replay a set time after the game closes (shown when replay starts with a game). |
+| **Quick clip** | Enables the second, shorter buffer and sets its length. |
+| **Output folder** | Where clips, recordings and screenshots go. |
+| **Rename clips after the game** | `<Game> YYYY.MM.DD - HH.MM.SS.mp4` instead of OBS's default names. |
+| **Per-game folders** | Puts each game's files in `<output folder>\<Game>\`. |
+| **Quality** | *Balanced*, *High*, *Ultra* or *Custom*. Custom shows rate control (CQP or VBR), quality or bitrates, and the NVENC preset. |
+| **Notifications** | Pop-up on/off and its screen corner; sound (*Chime*, *Pop*, *Windows sound* or *Off*) and volume; a button to try it out. |
+| **Hotkeys** | See [Hotkeys](#hotkeys). |
+| *Advanced:* **Encoding** | Encoder, output resolution, a button that sets OBS's canvas to your monitor's resolution, and the memory limit for the buffer. |
+| *Advanced:* **Audio** | Audio bitrate, the number of tracks and their names. |
+| *Advanced:* **Audio inputs** | Which sources are recorded, and on which tracks. |
+| *Advanced:* **Other** | OBS process priority, whether to switch to the AutoReplay scene on startup, apps that never count as a game (browsers, Discord, video players, … are listed by default), and live performance numbers. |
+
+## Files
+
+| What | Where / name |
+|---|---|
+| Replay clips | `<output folder>\<Game> 2026.12.04 - 19.22.56.mp4` |
+| Quick clips | `… (clip).mp4` |
+| Recordings | `… (recording).mp4` |
+| Screenshots | `<output folder>\<Game> 2026.12.04 - 19.22.56.png` |
+| Settings | `%APPDATA%\obs-studio\plugin_config\obs-autoreplay\config.json` |
+| Log | OBS's log (**Help → Log Files**); plugin lines start with `[AutoReplay]` |
+
+Clips without a game in them are named `Desktop …`.
+
+## Troubleshooting
+
+- **A hotkey does nothing.** Another program probably uses the same combination. Check the NVIDIA overlay, Discord and Steam, or pick a different combination on the settings page.
+- **A game is not detected.** The game must run fullscreen or borderless-fullscreen on the captured monitor. Make sure it is not on the excluded-apps list. Some anti-cheat systems block game capture; *Game and desktop* mode then records the desktop instead.
+- **The pop-up is missing from my clip.** That is intended: it is hidden from all screen capture.
+- **Stuttering clips while the GPU is at 100%.** Run OBS as administrator; the installer's autostart option does this for you.
+
+## Building from source
+
+You need Visual Studio 2022 or newer (the "Desktop development with C++" workload), CMake 3.20+, Ninja, Git, PowerShell 7, OBS Studio 33 installed in its default location, and [Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer.
 
 ```powershell
-pwsh scripts\setup-deps.ps1          # once; downloads Qt (obs-deps) + OBS headers, builds import libs
-plugin\build.cmd                     # -> plugin\build\obs-autoreplay.dll
-installer\build-installer.cmd        # -> installer\Output\obs-autoreplay-<ver>-setup.exe
+pwsh scripts\setup-deps.ps1     # once: downloads obs-deps Qt and the OBS headers, builds the import libraries
+plugin\build.cmd                # -> plugin\build\obs-autoreplay.dll
+installer\build-installer.cmd   # -> installer\Output\obs-autoreplay-<version>-setup.exe
 ```
 
-The plugin installs to `C:\ProgramData\obs-studio\plugins\obs-autoreplay\` and keeps its settings in `%APPDATA%\obs-studio\plugin_config\obs-autoreplay\config.json`.
+`setup-deps.ps1` targets OBS 33.0.3 by default; for another OBS release pass `-ObsVersion` and the matching obs-deps `-DepsVersion` (from that release's `CMakePresets.json`). The version number of the plugin is set once, in `plugin/CMakeLists.txt`.
+
+### Project layout
+
+```
+plugin/      the plugin (C++20, Qt 6, CMake)
+  src/
+    plugin.cpp          module entry points
+    controller.*        outputs, encoders, sources, game detection, hotkeys
+    config.*            settings model and JSON load/save
+    settings_page.*     the AutoReplay page in OBS Settings
+    overlay.*           the "clip saved" toast
+    sound.*             notification sounds (synthesised, no files shipped)
+  data/locale/          strings
+installer/   Inno Setup script and autostart-task script
+scripts/     build environment and dependency setup
+deps/        obsconfig.h for building against the OBS headers
+tools/       developer test programs (not shipped)
+docs/        images for this README
+```
+
+### Developer tools
+
+- `tools\build.cmd` builds `ar_testgame.exe <seconds>`, a fullscreen D3D11 window to test game capture, and `ar_bench.exe`, an uncapped benchmark that stamps every frame with a timestamp barcode for frame-time and quality comparisons.
+- `tools\toast\build.cmd` builds `toast_preview.exe [out_dir]`, which shows each pop-up over a neutral backdrop and saves screenshots of it (no OBS needed).
+- `tools\sound\build.cmd` builds `sound_test.exe`, which plays every notification sound.
+
+## License
+
+[GPL-2.0-or-later](LICENSE). OBS Studio and libobs are GPL-2.0-or-later, and plugins that link against them are distributed under the same terms.

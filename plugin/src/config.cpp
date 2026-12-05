@@ -1,7 +1,6 @@
 #include "config.hpp"
 #include "common.hpp"
 #include <QDir>
-#include <QFileInfo>
 
 QString Config::defaultExcluded()
 {
@@ -11,8 +10,6 @@ QString Config::defaultExcluded()
 
 QString Config::defaultOutputDir()
 {
-	if (QFileInfo::exists("D:/"))
-		return QStringLiteral("D:") + QChar(0x5C) + "Recordings";
 	return QDir::toNativeSeparators(QDir::homePath() + "/Videos/AutoReplay");
 }
 
@@ -32,7 +29,7 @@ bool Config::encoderParamsDiffer(const Config &o) const
 	return encoder != o.encoder || quality != o.quality || audio_bitrate != o.audio_bitrate ||
 	       rate_mode != o.rate_mode || target_mbps != o.target_mbps || max_mbps != o.max_mbps ||
 	       nvenc_preset != o.nvenc_preset || output_scale != o.output_scale ||
-	       separate_audio_tracks != o.separate_audio_tracks || record_mic != o.record_mic;
+	       track_names != o.track_names;
 }
 
 bool Config::outputParamsDiffer(const Config &o) const
@@ -54,6 +51,108 @@ QString configFilePath()
 	return s;
 }
 
+static AudioInput mkInput(const char *name, const char *type, uint32_t tracks, bool enabled = true)
+{
+	AudioInput a;
+	a.name = name;
+	a.type = type;
+	a.tracks = tracks;
+	a.enabled = enabled;
+	return a;
+}
+
+QList<AudioInput> Config::defaultAudioInputs()
+{
+	return {mkInput("Desktop audio", "obs_desktop", 0x1), mkInput("Microphone", "obs_mic", 0x5),
+		mkInput("Game audio", "game", 0x2)};
+}
+
+static void loadAudio(Config &c, obs_data_t *d)
+{
+	c.track_names.clear();
+	c.audio_inputs.clear();
+	obs_data_array_t *tr = obs_data_get_array(d, "audio_tracks");
+	if (!tr) {
+		// migrate the old separate_audio_tracks / record_mic switches
+		bool sep = obs_data_get_bool(d, "separate_audio_tracks");
+		bool mic = obs_data_get_bool(d, "record_mic");
+		if (sep) {
+			c.track_names = {"Full mix", "Game", "Microphone"};
+			c.audio_inputs = {mkInput("Desktop audio", "obs_desktop", 0x1),
+					  mkInput("Microphone", "obs_mic", 0x5, mic), mkInput("Game audio", "game", 0x2)};
+		} else {
+			c.track_names = {"Mix"};
+			c.audio_inputs = {mkInput("Desktop audio", "obs_desktop", 0x1),
+					  mkInput("Microphone", "obs_mic", 0x1, mic), mkInput("Game audio", "game", 0)};
+		}
+		return;
+	}
+	size_t n = obs_data_array_count(tr);
+	for (size_t i = 0; i < n && i < 6; i++) {
+		obs_data_t *it = obs_data_array_item(tr, i);
+		c.track_names << QString::fromUtf8(obs_data_get_string(it, "name"));
+		obs_data_release(it);
+	}
+	obs_data_array_release(tr);
+	if (c.track_names.isEmpty())
+		c.track_names << "Mix";
+	uint32_t valid = (1u << c.track_names.size()) - 1;
+	QStringList types{"obs_desktop", "obs_mic", "game", "output_device", "input_device", "app"};
+	QStringList once;
+	obs_data_array_t *ia = obs_data_get_array(d, "audio_inputs");
+	n = ia ? obs_data_array_count(ia) : 0;
+	for (size_t i = 0; i < n; i++) {
+		obs_data_t *it = obs_data_array_item(ia, i);
+		AudioInput a;
+		a.name = QString::fromUtf8(obs_data_get_string(it, "name"));
+		a.type = QString::fromUtf8(obs_data_get_string(it, "type"));
+		a.device = QString::fromUtf8(obs_data_get_string(it, "device"));
+		a.tracks = (uint32_t)obs_data_get_int(it, "tracks") & valid;
+		a.enabled = obs_data_has_user_value(it, "enabled") ? obs_data_get_bool(it, "enabled") : true;
+		obs_data_release(it);
+		if (!types.contains(a.type))
+			continue;
+		if (a.type == "obs_desktop" || a.type == "obs_mic" || a.type == "game") {
+			if (once.contains(a.type))
+				continue;
+			once << a.type;
+			a.device.clear();
+		}
+		c.audio_inputs << a;
+	}
+	if (ia)
+		obs_data_array_release(ia);
+}
+
+static void storeAudio(const Config &c, obs_data_t *d)
+{
+	obs_data_array_t *tr = obs_data_array_create();
+	for (const QString &n : c.track_names) {
+		obs_data_t *it = obs_data_create();
+		obs_data_set_string(it, "name", U8(n));
+		obs_data_array_push_back(tr, it);
+		obs_data_release(it);
+	}
+	obs_data_set_array(d, "audio_tracks", tr);
+	obs_data_array_release(tr);
+	obs_data_array_t *ia = obs_data_array_create();
+	for (const AudioInput &a : c.audio_inputs) {
+		obs_data_t *it = obs_data_create();
+		obs_data_set_string(it, "name", U8(a.name));
+		obs_data_set_string(it, "type", U8(a.type));
+		obs_data_set_string(it, "device", U8(a.device));
+		obs_data_set_int(it, "tracks", a.tracks);
+		obs_data_set_bool(it, "enabled", a.enabled);
+		obs_data_array_push_back(ia, it);
+		obs_data_release(it);
+	}
+	obs_data_set_array(d, "audio_inputs", ia);
+	obs_data_array_release(ia);
+	// legacy keys are no longer written
+	obs_data_unset_user_value(d, "separate_audio_tracks");
+	obs_data_unset_user_value(d, "record_mic");
+}
+
 void loadConfig(Config &c, obs_data_t *d)
 {
 	obs_data_set_default_string(d, "start_trigger", "obs_start");
@@ -73,8 +172,8 @@ void loadConfig(Config &c, obs_data_t *d)
 	obs_data_set_default_string(d, "monitor_id", "");
 	obs_data_set_default_bool(d, "quick_enabled", true);
 	obs_data_set_default_int(d, "quick_seconds", 30);
-	obs_data_set_default_bool(d, "separate_audio_tracks", true);
-	obs_data_set_default_bool(d, "record_mic", true);
+	obs_data_set_default_bool(d, "separate_audio_tracks", true); // legacy, migration only
+	obs_data_set_default_bool(d, "record_mic", true);            // legacy, migration only
 	obs_data_set_default_string(d, "rate_mode", "cqp");
 	obs_data_set_default_int(d, "target_mbps", 50);
 	obs_data_set_default_int(d, "max_mbps", 80);
@@ -84,6 +183,8 @@ void loadConfig(Config &c, obs_data_t *d)
 	obs_data_set_default_string(d, "process_priority", "above_normal");
 	obs_data_set_default_bool(d, "overlay_enabled", true);
 	obs_data_set_default_int(d, "overlay_corner", 1);
+	obs_data_set_default_string(d, "notify_sound", "chime");
+	obs_data_set_default_int(d, "notify_volume", 70);
 
 	c.start_trigger = QString::fromUtf8(obs_data_get_string(d, "start_trigger"));
 	c.capture_mode = QString::fromUtf8(obs_data_get_string(d, "capture_mode"));
@@ -93,6 +194,12 @@ void loadConfig(Config &c, obs_data_t *d)
 	c.output_dir = QString::fromUtf8(obs_data_get_string(d, "output_dir"));
 	c.rename_clips = obs_data_get_bool(d, "rename_clips");
 	c.save_sound = obs_data_get_bool(d, "save_sound");
+	c.notify_sound = QString::fromUtf8(obs_data_get_string(d, "notify_sound"));
+	if (!obs_data_has_user_value(d, "notify_sound") && !c.save_sound)
+		c.notify_sound = "off"; // keep a pre-2.5 "no sound" choice
+	if (!QStringList{"chime", "pop", "system", "off"}.contains(c.notify_sound))
+		c.notify_sound = "chime";
+	c.notify_volume = qBound(0, (int)obs_data_get_int(d, "notify_volume"), 100);
 	c.replay_seconds = (int)obs_data_get_int(d, "replay_seconds");
 	c.replay_max_mb = (int)obs_data_get_int(d, "replay_max_mb");
 	c.encoder = QString::fromUtf8(obs_data_get_string(d, "encoder"));
@@ -102,8 +209,7 @@ void loadConfig(Config &c, obs_data_t *d)
 	c.monitor_id = QString::fromUtf8(obs_data_get_string(d, "monitor_id"));
 	c.quick_enabled = obs_data_get_bool(d, "quick_enabled");
 	c.quick_seconds = qBound(5, (int)obs_data_get_int(d, "quick_seconds"), 600);
-	c.separate_audio_tracks = obs_data_get_bool(d, "separate_audio_tracks");
-	c.record_mic = obs_data_get_bool(d, "record_mic");
+	loadAudio(c, d);
 	c.rate_mode = QString::fromUtf8(obs_data_get_string(d, "rate_mode"));
 	if (c.rate_mode != "cqp" && c.rate_mode != "vbr")
 		c.rate_mode = "cqp";
@@ -140,7 +246,9 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_set_string(d, "excluded", U8(c.excluded));
 	obs_data_set_string(d, "output_dir", U8(c.output_dir));
 	obs_data_set_bool(d, "rename_clips", c.rename_clips);
-	obs_data_set_bool(d, "save_sound", c.save_sound);
+	obs_data_set_bool(d, "save_sound", c.notify_sound != "off");
+	obs_data_set_string(d, "notify_sound", c.notify_sound.toUtf8().constData());
+	obs_data_set_int(d, "notify_volume", c.notify_volume);
 	obs_data_set_int(d, "replay_seconds", c.replay_seconds);
 	obs_data_set_int(d, "replay_max_mb", c.replay_max_mb);
 	obs_data_set_string(d, "encoder", U8(c.encoder));
@@ -150,8 +258,7 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_set_string(d, "monitor_id", U8(c.monitor_id));
 	obs_data_set_bool(d, "quick_enabled", c.quick_enabled);
 	obs_data_set_int(d, "quick_seconds", c.quick_seconds);
-	obs_data_set_bool(d, "separate_audio_tracks", c.separate_audio_tracks);
-	obs_data_set_bool(d, "record_mic", c.record_mic);
+	storeAudio(c, d);
 	obs_data_set_string(d, "rate_mode", U8(c.rate_mode));
 	obs_data_set_int(d, "target_mbps", c.target_mbps);
 	obs_data_set_int(d, "max_mbps", c.max_mbps);

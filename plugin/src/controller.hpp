@@ -9,7 +9,15 @@
 #include <memory>
 #include <ctime>
 
-class SettingsDialog;
+class SettingsPage;
+
+// One key combination of a hotkey binding (key is an OBS key name such as "OBS_KEY_SEMICOLON").
+struct HotkeyCombo {
+	QString key;
+	bool ctrl = false, alt = false, shift = false, win = false;
+	bool isEmpty() const { return key.isEmpty(); }
+	bool operator==(const HotkeyCombo &) const = default;
+};
 struct SigCtx;
 
 class Controller {
@@ -48,14 +56,24 @@ public:
 	QList<QPair<QString, QString>> availableEncoders() const; // id, friendly name
 	QList<QPair<QString, QString>> monitorChoices() const;    // id, name
 	QString currentMonitorId() const;
-	QString hotkeyText(int idx) const;
-	static int hotkeyCount();
 	static QString hotkeyDesc(int idx);
+	HotkeyCombo hotkeyCombo(int idx) const;               // first binding, empty if none
+	void setHotkeyCombo(int idx, const HotkeyCombo &c);   // replaces all bindings (persisted on the next persist())
+	static QString comboText(const HotkeyCombo &c);       // "Ctrl+Alt+;"
+	static HotkeyCombo comboFromVirtualKey(int vk, bool ctrl, bool alt, bool shift, bool win);
+	void setHotkeysSuspended(bool s) { hk_suspended_ = s; } // while the settings page captures a combo
 
 	// returns an error message for the user, or empty on success / deferred
 	QString setCanvasToMonitor(int fps);
 
-	void showDialog();
+	void showSettings(); // open OBS Settings on the AutoReplay page
+	bool takeOpenFlag()
+	{
+		bool f = open_page_;
+		open_page_ = false;
+		return f;
+	}
+	void setPage(SettingsPage *p);
 	void notifyStatus();
 
 private:
@@ -95,9 +113,12 @@ private:
 	void onReplaySaved(int slot, const QString &path);
 	void onScreenshotTaken();
 	void logPerf(const char *when) const;
-	int trackCount() const;
+	int trackCount() const { return cfg_.trackCount(); }
+	QString trackTitle(int t) const;
 	void applyAudioRouting();
-	void applyGameCaptureSettings();
+	void applyGameCaptureSettings(uint32_t mask);
+	void applyAuxSources(uint32_t lim);
+	void clearAuxSources();
 	void applySystemSettings();
 	void fail(const QString &title, const QString &detail = QString());
 	QString targetDir(const QString &name) const;
@@ -144,7 +165,14 @@ private:
 	OutSlot slots_[S_COUNT];
 	QTimer wd_[S_COUNT];
 	obs_encoder_t *venc_ = nullptr;
-	obs_encoder_t *aenc_[3] = {nullptr, nullptr, nullptr};
+	obs_encoder_t *aenc_[6] = {};
+	int enc_tracks_ = 0; // audio encoders currently created
+	struct AuxSrc {
+		QString key; // type|device
+		obs_source_t *src = nullptr;
+		uint32_t ch = 0;
+	};
+	QList<AuxSrc> aux_; // plugin-owned audio sources on output channels >= AUX_FIRST_CHANNEL
 	QString active_encoder_;
 	QString last_clip_, last_rec_;
 	bool overlay_ready_ = false;
@@ -165,5 +193,8 @@ private:
 				    OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
 	obs_data_t *saved_hotkeys_ = nullptr; // loaded config root (for hotkey bindings)
 	bool hotkeys_registered_ = false;
-	QPointer<SettingsDialog> dialog_;
+	bool hk_suspended_ = false;
+	QPointer<SettingsPage> page_;
+	QObject *injector_ = nullptr;
+	bool open_page_ = false;
 };

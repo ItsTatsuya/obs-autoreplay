@@ -5,12 +5,15 @@
 build/
 installer/Output/
 *.exe
+*.dll
 *.pdb
 *.obj
 *.ilk
+*.exp
+*.lib
+tools/toast/platforms/
 
 # local test artefacts (may contain desktop screenshots)
-plugin/tools/overlay-test/shots/
 *.log
 *.png
-!docs/**/*.png
+!docs/*.png

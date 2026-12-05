@@ -1,11 +1,23 @@
 #include "controller.hpp"
-#include "settings_dialog.hpp"
+#include "settings_page.hpp"
+#include "sound.hpp"
 #include "overlay.hpp"
 #include <cmath>
 #include <QDateTime>
 #include <QDir>
+#include <QAction>
+#include <QApplication>
+#include <QCloseEvent>
+#include <QDialogButtonBox>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPushButton>
+#include <QStackedWidget>
+#include <QTimer>
 #include <QFileInfo>
 #include <util/config-file.h>
+#include <util/windows/window-helpers.h>
 #include <windows.h>
 
 struct SigCtx {
@@ -38,10 +50,6 @@ const HotkeyDef HOTKEYS[5] = {
 	 "{\"bindings\":[{\"key\":\"OBS_KEY_F1\",\"alt\":true}]}"},
 };
 
-void beep(bool ok)
-{
-	MessageBeep(ok ? MB_ICONASTERISK : MB_ICONHAND);
-}
 
 const char *stateName(int s)
 {
@@ -172,16 +180,114 @@ void fitToCanvas(obs_sceneitem_t *item)
 
 } // namespace
 
+
+// ------------------------------------------------------------------ OBS Settings page injection
+
+namespace {
+
+// Asks whether to keep unsaved AutoReplay edits when the Settings dialog is closed.
+class CloseGuard : public QObject {
+public:
+	CloseGuard(QWidget *dlg, SettingsPage *page) : QObject(dlg), page_(page) {}
+	bool eventFilter(QObject *o, QEvent *e) override
+	{
+		if (e->type() == QEvent::Close && page_ && page_->dirty()) {
+			auto r = QMessageBox::question(static_cast<QWidget *>(o), "AutoReplay", "Save AutoReplay changes?",
+						       QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
+						       QMessageBox::Yes);
+			if (r == QMessageBox::Cancel) {
+				e->ignore();
+				return true;
+			}
+			if (r == QMessageBox::Yes)
+				page_->applyNow();
+			else
+				page_->discard();
+		}
+		return false;
+	}
+
+private:
+	QPointer<SettingsPage> page_;
+};
+
+void injectPage(QWidget *dlg)
+{
+	auto *list = dlg->findChild<QListWidget *>("listWidget");
+	auto *stack = dlg->findChild<QStackedWidget *>("settingsPages");
+	auto *bb = dlg->findChild<QDialogButtonBox *>("buttonBox");
+	if (!list || !stack || !bb || list->count() != stack->count()) {
+		ar_log("warning: OBS Settings layout not recognised, AutoReplay page not added");
+		return;
+	}
+	auto *page = new SettingsPage(stack);
+	QIcon icon = list->count() > 3 ? list->item(3)->icon() : QIcon();
+	auto *item = new QListWidgetItem(icon, "AutoReplay");
+	if (list->count() > 0) {
+		item->setSizeHint(list->item(0)->sizeHint());
+	}
+	list->addItem(item);
+	stack->addWidget(page);
+
+	QPointer<SettingsPage> pp(page);
+	Controller::get().setPage(page);
+	if (QPushButton *apply = bb->button(QDialogButtonBox::Apply)) {
+		QPointer<QPushButton> ap(apply);
+		page->onDirty = [ap] {
+			if (ap)
+				ap->setEnabled(true);
+		};
+		QObject::connect(apply, &QAbstractButton::pressed, page, [pp] {
+			if (pp && pp->dirty())
+				pp->applyNow();
+		});
+	}
+	if (QPushButton *ok = bb->button(QDialogButtonBox::Ok))
+		QObject::connect(ok, &QAbstractButton::pressed, page, [pp] {
+			if (pp && pp->dirty())
+				pp->applyNow();
+		});
+	if (QPushButton *cancel = bb->button(QDialogButtonBox::Cancel))
+		QObject::connect(cancel, &QAbstractButton::pressed, page, [pp] {
+			if (pp)
+				pp->discard();
+		});
+	dlg->installEventFilter(new CloseGuard(dlg, page));
+
+	if (Controller::get().takeOpenFlag()) {
+		int row = list->count() - 1;
+		list->setCurrentRow(row);
+		QPointer<QListWidget> lp(list);
+		QTimer::singleShot(0, list, [lp, row] {
+			if (lp)
+				lp->setCurrentRow(row);
+		});
+	}
+}
+
+} // namespace
+
+class SettingsInjector : public QObject {
+public:
+	bool eventFilter(QObject *o, QEvent *e) override
+	{
+		if (e->type() == QEvent::Show && o->isWidgetType()) {
+			auto *w = static_cast<QWidget *>(o);
+			if (w->isWindow() && w->inherits("OBSBasicSettings") && !w->property("arInjected").toBool()) {
+				w->setProperty("arInjected", true);
+				injectPage(w);
+			}
+		}
+		return false;
+	}
+};
+
 Controller &Controller::get()
 {
 	static Controller *inst = new Controller(); // intentionally never destroyed
 	return *inst;
 }
 
-int Controller::hotkeyCount()
-{
-	return 5;
-}
 QString Controller::hotkeyDesc(int i)
 {
 	return QString::fromUtf8(HOTKEYS[i].desc);
@@ -227,6 +333,9 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 		applySystemSettings();
 		registerHotkeys();
 		setup();
+		if (!injector_)
+			injector_ = new SettingsInjector;
+		qApp->installEventFilter(injector_);
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
 		if (loaded_)
@@ -234,6 +343,7 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
 		teardownScene();
+		clearAuxSources();
 		break;
 	case OBS_FRONTEND_EVENT_SCREENSHOT_TAKEN:
 		onScreenshotTaken();
@@ -257,11 +367,13 @@ void Controller::shutdown()
 	for (int i = 0; i < S_COUNT; i++)
 		wd_[i].stop();
 	persist();
-	if (dialog_) {
-		delete dialog_.data();
-		dialog_ = nullptr;
+	if (injector_) {
+		qApp->removeEventFilter(injector_);
+		delete injector_;
+		injector_ = nullptr;
 	}
 	teardownScene();
+	clearAuxSources();
 	logPerf("shutdown");
 	// Finalize a running recording gracefully (bounded wait), then force-stop everything else.
 	if (slots_[S_REC].out && obs_output_active(slots_[S_REC].out)) {
@@ -326,7 +438,7 @@ void Controller::registerHotkeys()
 
 void Controller::onHotkey(int idx)
 {
-	if (shut_)
+	if (shut_ || hk_suspended_)
 		return;
 	switch (idx) {
 	case 0:
@@ -370,39 +482,87 @@ void Controller::persist()
 	obs_data_release(d);
 }
 
-QString Controller::hotkeyText(int idx) const
+HotkeyCombo Controller::hotkeyCombo(int idx) const
 {
-	if (hk_ids_[idx] == OBS_INVALID_HOTKEY_ID)
-		return "(not registered)";
+	HotkeyCombo c;
+	if (idx < 0 || idx >= 5 || hk_ids_[idx] == OBS_INVALID_HOTKEY_ID)
+		return c;
 	obs_data_array_t *arr = obs_hotkey_save(hk_ids_[idx]);
-	QStringList combos;
-	if (arr) {
-		for (size_t i = 0; i < obs_data_array_count(arr); i++) {
-			obs_data_t *it = obs_data_array_item(arr, i);
-			QStringList parts;
-			if (obs_data_get_bool(it, "control"))
-				parts << "Ctrl";
-			if (obs_data_get_bool(it, "alt"))
-				parts << "Alt";
-			if (obs_data_get_bool(it, "shift"))
-				parts << "Shift";
-			if (obs_data_get_bool(it, "command"))
-				parts << "Win";
-			obs_key_t k = obs_key_from_name(obs_data_get_string(it, "key"));
-			if (k != OBS_KEY_NONE) {
-				struct dstr s;
-				dstr_init(&s);
-				obs_key_to_str(k, &s);
-				parts << QString::fromUtf8(s.array ? s.array : "?");
-				dstr_free(&s);
-			}
-			if (!parts.isEmpty())
-				combos << parts.join("+");
-			obs_data_release(it);
+	if (!arr)
+		return c;
+	for (size_t i = 0; i < obs_data_array_count(arr) && c.isEmpty(); i++) {
+		obs_data_t *it = obs_data_array_item(arr, i);
+		const char *key = obs_data_get_string(it, "key");
+		if (key && *key && obs_key_from_name(key) != OBS_KEY_NONE) {
+			c.key = QString::fromUtf8(key);
+			c.ctrl = obs_data_get_bool(it, "control");
+			c.alt = obs_data_get_bool(it, "alt");
+			c.shift = obs_data_get_bool(it, "shift");
+			c.win = obs_data_get_bool(it, "command");
 		}
-		obs_data_array_release(arr);
+		obs_data_release(it);
 	}
-	return combos.isEmpty() ? QString("(not set)") : combos.join(", ");
+	obs_data_array_release(arr);
+	return c;
+}
+
+void Controller::setHotkeyCombo(int idx, const HotkeyCombo &c)
+{
+	if (idx < 0 || idx >= 5 || hk_ids_[idx] == OBS_INVALID_HOTKEY_ID)
+		return;
+	obs_data_array_t *arr = obs_data_array_create();
+	if (!c.isEmpty()) {
+		obs_data_t *it = obs_data_create();
+		obs_data_set_string(it, "key", U8(c.key));
+		obs_data_set_bool(it, "control", c.ctrl);
+		obs_data_set_bool(it, "alt", c.alt);
+		obs_data_set_bool(it, "shift", c.shift);
+		obs_data_set_bool(it, "command", c.win);
+		obs_data_array_push_back(arr, it);
+		obs_data_release(it);
+	}
+	obs_hotkey_load(hk_ids_[idx], arr); // replaces the existing bindings
+	obs_data_array_release(arr);
+	ar_log("hotkey %s set to %s", HOTKEYS[idx].id, c.isEmpty() ? "(none)" : U8(comboText(c)));
+}
+
+QString Controller::comboText(const HotkeyCombo &c)
+{
+	if (c.isEmpty())
+		return QString();
+	QStringList parts;
+	if (c.ctrl)
+		parts << "Ctrl";
+	if (c.alt)
+		parts << "Alt";
+	if (c.shift)
+		parts << "Shift";
+	if (c.win)
+		parts << "Win";
+	obs_key_t k = obs_key_from_name(U8(c.key));
+	struct dstr s;
+	dstr_init(&s);
+	obs_key_to_str(k, &s);
+	parts << QString::fromUtf8(s.array && *s.array ? s.array : "?");
+	dstr_free(&s);
+	return parts.join("+");
+}
+
+HotkeyCombo Controller::comboFromVirtualKey(int vk, bool ctrl, bool alt, bool shift, bool win)
+{
+	HotkeyCombo c;
+	obs_key_t k = obs_key_from_virtual_key(vk);
+	if (k == OBS_KEY_NONE)
+		return c;
+	const char *name = obs_key_to_name(k);
+	if (!name || !*name)
+		return c;
+	c.key = QString::fromUtf8(name);
+	c.ctrl = ctrl;
+	c.alt = alt;
+	c.shift = shift;
+	c.win = win;
+	return c;
 }
 
 // ------------------------------------------------------------------ game / trigger logic
@@ -650,17 +810,17 @@ Controller::State Controller::state() const
 	return s;
 }
 
-int Controller::trackCount() const
+// Track title shown in players: both the ffmpeg muxer and mp4_output use the audio encoder's name.
+QString Controller::trackTitle(int t) const
 {
-	if (!cfg_.separate_audio_tracks)
-		return 1;
-	return cfg_.record_mic ? 3 : 2;
+	QString n = t < cfg_.track_names.size() ? cfg_.track_names[t].trimmed() : QString();
+	return n.isEmpty() ? QString("Track %1").arg(t + 1) : n;
 }
 
 void Controller::fail(const QString &title, const QString &detail)
 {
-	// Errors only beep: the on-screen toast is reserved for "replay saved".
-	beep(false);
+	// Errors only play the error sound: the on-screen toast is reserved for "saved".
+	Sound::play(cfg_.notify_sound, cfg_.notify_volume, false);
 	ar_warn("%s%s%s", U8(title), detail.isEmpty() ? "" : ": ", U8(detail));
 }
 
@@ -689,6 +849,7 @@ bool Controller::ensureEncoders()
 	applyAudioRouting();
 	QString eid = effectiveEncoder();
 	int tracks = trackCount();
+	enc_tracks_ = tracks;
 	ar_log("creating shared encoders (encoder=%s rate=%s q=%d %d/%d Mbps preset=%s scale=%s audio=%dk x%d)", U8(eid),
 	       U8(cfg_.rate_mode), cfg_.quality, cfg_.target_mbps, cfg_.max_mbps, U8(cfg_.nvenc_preset),
 	       U8(cfg_.output_scale), cfg_.audio_bitrate, tracks);
@@ -702,19 +863,19 @@ bool Controller::ensureEncoders()
 	for (int t = 0; t < tracks; t++) {
 		obs_data_t *as = obs_data_create();
 		obs_data_set_int(as, "bitrate", cfg_.audio_bitrate);
-		QString nm = QString("AutoReplay Audio %1").arg(t + 1);
-		aenc_[t] = obs_audio_encoder_create("ffmpeg_aac", U8(nm), as, (size_t)t, nullptr);
+		aenc_[t] = obs_audio_encoder_create("ffmpeg_aac", U8(trackTitle(t)), as, (size_t)t, nullptr);
 		obs_data_release(as);
 		ok = ok && aenc_[t] != nullptr;
 	}
 	if (!ok) {
 		ar_warn("failed to create encoders (venc=%p)", (void *)venc_);
 		releaseEncodersIfIdle();
-		for (int t = 0; t < 3; t++)
+		for (int t = 0; t < 6; t++)
 			if (aenc_[t]) {
 				obs_encoder_release(aenc_[t]);
 				aenc_[t] = nullptr;
 			}
+		enc_tracks_ = 0;
 		if (venc_) {
 			obs_encoder_release(venc_);
 			venc_ = nullptr;
@@ -746,11 +907,12 @@ void Controller::releaseEncodersIfIdle()
 	for (int i = 0; i < S_COUNT; i++)
 		if (slots_[i].out)
 			return;
-	for (int t = 0; t < 3; t++)
+	for (int t = 0; t < 6; t++)
 		if (aenc_[t]) {
 			obs_encoder_release(aenc_[t]);
 			aenc_[t] = nullptr;
 		}
+	enc_tracks_ = 0;
 	if (venc_) {
 		obs_encoder_release(venc_);
 		venc_ = nullptr;
@@ -791,7 +953,7 @@ bool Controller::createAndStart(int i, const QString &why)
 		return false;
 	}
 	obs_output_set_video_encoder(sl.out, venc_);
-	for (int t = 0; t < trackCount(); t++)
+	for (int t = 0; t < enc_tracks_; t++)
 		obs_output_set_audio_encoder(sl.out, aenc_[t], (size_t)t);
 
 	sl.gen++;
@@ -1056,8 +1218,7 @@ void Controller::onScreenshotTaken()
 	}
 	QString name = currentGameName();
 	QString final = moveToLibrary(path, name, QString(), true);
-	if (cfg_.save_sound)
-		beep(true);
+	Sound::play(cfg_.notify_sound, cfg_.notify_volume, true);
 	ar_log("screenshot saved: %s", U8(final));
 }
 
@@ -1107,26 +1268,33 @@ void Controller::onReplaySaved(int slot, const QString &rawPath)
 		return;
 	}
 	QString path = QDir::toNativeSeparators(rawPath);
-	if (cfg_.save_sound)
-		beep(true);
+	Sound::play(cfg_.notify_sound, cfg_.notify_volume, true);
 	int secs = slot == S_MAIN ? cfg_.replay_seconds : cfg_.quick_seconds;
 	QString name = clipName(secs);
 	last_clip_ = moveToLibrary(path, name, slot == S_QUICK ? " (clip)" : QString(), false);
 	int started = slots_[slot].started ? (int)(time(nullptr) - slots_[slot].started) : secs;
 	int len = qMax(0, qMin(secs, started));
-	QString lens = QString("%1:%2").arg(len / 60).arg(len % 60, 2, 10, QChar('0'));
-	Overlay::notify(Overlay::Kind::Success, slot == S_MAIN ? "Instant replay saved" : "Quick clip saved",
-			name + " · " + lens);
+	// "Saved the last 20 s" / "5 min" / "4 min 32 s" (same wording as the settings page)
+	QString lens = len < 60 ? QString("%1 s").arg(len)
+		       : len % 60 == 0 ? QString("%1 min").arg(len / 60)
+				       : QString("%1 min %2 s").arg(len / 60).arg(len % 60);
+	Overlay::notify(Overlay::Kind::Clip, "Saved the last " + lens);
 	notifyStatus();
 }
 
 // ------------------------------------------------------------------ audio routing / game capture
 
-void Controller::applyGameCaptureSettings()
+// Mask of tracks (low trackCount() bits) an input feeds; a disabled input feeds none.
+static uint32_t inputMask(const AudioInput &a, uint32_t lim)
+{
+	return a.enabled ? (a.tracks & lim) : 0;
+}
+
+void Controller::applyGameCaptureSettings(uint32_t mask)
 {
 	if (!game_src_)
 		return;
-	bool wantAudio = cfg_.separate_audio_tracks;
+	bool wantAudio = mask != 0;
 	obs_data_t *s = obs_source_get_settings(game_src_);
 	bool ca = obs_data_get_bool(s, "capture_audio"), lf = obs_data_get_bool(s, "limit_framerate");
 	obs_data_release(s);
@@ -1138,27 +1306,168 @@ void Controller::applyGameCaptureSettings()
 		obs_data_release(u);
 		ar_log("game capture: capture_audio=%d limit_framerate=1", (int)wantAudio);
 	}
-	obs_source_set_audio_mixers(game_src_, wantAudio ? 0x2 : 0x1); // track 2 = game audio only
+	if (obs_source_get_audio_mixers(game_src_) != mask)
+		obs_source_set_audio_mixers(game_src_, mask);
 	obs_source_set_monitoring_enabled(game_src_, false);
+}
+
+// "title:class:exe" window string as read by win-wasapi / window-helpers (':' -> #3A, '#' -> #23).
+static QString windowStringForExe(const QString &exe)
+{
+	QString e = exe;
+	e.replace("#", "#23").replace(":", "#3A");
+	return "::" + e;
+}
+
+static constexpr uint32_t AUX_FIRST_CHANNEL = 10;
+
+// Plugin-owned capture sources for output/input devices and single applications. They live on output
+// channels >= 10 (the frontend saves only channels 1-6 and clears all channels on a collection change).
+void Controller::applyAuxSources(uint32_t lim)
+{
+	struct Want {
+		QString key, name, type, device;
+		uint32_t mask;
+	};
+	QList<Want> want;
+	for (const AudioInput &a : cfg_.audio_inputs) {
+		if (a.type != "output_device" && a.type != "input_device" && a.type != "app")
+			continue;
+		uint32_t m = inputMask(a, lim);
+		if (!m || (a.type == "app" && a.device.trimmed().isEmpty()))
+			continue;
+		want.append({a.type + "|" + a.device, "AR Audio: " + (a.name.isEmpty() ? a.type : a.name), a.type,
+			     a.device, m});
+	}
+	// drop sources no longer wanted
+	QList<bool> used;
+	for (int i = 0; i < want.size(); i++)
+		used << false;
+	for (int i = aux_.size() - 1; i >= 0; i--) {
+		int match = -1;
+		for (int j = 0; j < want.size(); j++)
+			if (!used[j] && want[j].key == aux_[i].key) {
+				match = j;
+				break;
+			}
+		if (match >= 0) {
+			used[match] = true;
+			continue;
+		}
+		ar_log("audio input removed: channel %u", aux_[i].ch);
+		obs_source_t *cur = obs_get_output_source(aux_[i].ch);
+		if (cur == aux_[i].src)
+			obs_set_output_source(aux_[i].ch, nullptr);
+		if (cur)
+			obs_source_release(cur);
+		obs_source_release(aux_[i].src);
+		aux_.removeAt(i);
+	}
+	// update kept sources, create the new ones
+	QList<bool> taken;
+	for (int i = 0; i < aux_.size(); i++)
+		taken << false;
+	for (int j = 0; j < want.size(); j++) {
+		const Want &w = want[j];
+		int idx = -1;
+		for (int i = 0; i < aux_.size(); i++)
+			if (!taken[i] && aux_[i].key == w.key) {
+				idx = i;
+				break;
+			}
+		if (idx < 0) {
+			obs_data_t *st = obs_data_create();
+			const char *id;
+			if (w.type == "app") {
+				id = "wasapi_process_output_capture";
+				obs_data_set_string(st, "window", U8(windowStringForExe(w.device)));
+				obs_data_set_int(st, "priority", WINDOW_PRIORITY_EXE);
+			} else {
+				id = w.type == "output_device" ? "wasapi_output_capture" : "wasapi_input_capture";
+				obs_data_set_string(st, "device_id", w.device.isEmpty() ? "default" : U8(w.device));
+			}
+			// private: OBS saves every public source into the scene collection, which would bring these
+			// back as orphan duplicates on the next start
+			obs_source_t *src = obs_source_create_private(id, U8(w.name), st);
+			obs_data_release(st);
+			if (!src) {
+				ar_warn("failed to create audio source %s (%s)", id, U8(w.name));
+				continue;
+			}
+			AuxSrc a;
+			a.key = w.key;
+			a.src = src;
+			for (uint32_t ch = AUX_FIRST_CHANNEL;; ch++) {
+				bool mine = false;
+				for (const AuxSrc &o : aux_)
+					mine = mine || o.ch == ch;
+				if (mine)
+					continue;
+				obs_source_t *cur = obs_get_output_source(ch);
+				if (cur) {
+					obs_source_release(cur);
+					continue;
+				}
+				a.ch = ch;
+				break;
+			}
+			aux_.append(a);
+			taken << true;
+			idx = aux_.size() - 1;
+			ar_log("audio input '%s' (%s) on channel %u", U8(w.name), id, a.ch);
+		} else {
+			taken[idx] = true;
+			if (w.name != QString::fromUtf8(obs_source_get_name(aux_[idx].src)))
+				obs_source_set_name(aux_[idx].src, U8(w.name));
+		}
+		AuxSrc &a = aux_[idx];
+		obs_source_t *cur = obs_get_output_source(a.ch);
+		if (cur != a.src)
+			obs_set_output_source(a.ch, a.src); // new, or cleared by a scene collection change
+		if (cur)
+			obs_source_release(cur);
+		if (obs_source_get_audio_mixers(a.src) != w.mask) {
+			obs_source_set_audio_mixers(a.src, w.mask);
+			ar_log("audio channel %u (%s) mixers -> 0x%x", a.ch, U8(w.name), w.mask);
+		}
+		obs_source_set_monitoring_enabled(a.src, false);
+	}
+}
+
+void Controller::clearAuxSources()
+{
+	for (const AuxSrc &a : aux_) {
+		obs_source_t *cur = obs_get_output_source(a.ch);
+		if (cur == a.src)
+			obs_set_output_source(a.ch, nullptr);
+		if (cur)
+			obs_source_release(cur);
+		obs_source_release(a.src);
+	}
+	aux_.clear();
 }
 
 void Controller::applyAudioRouting()
 {
-	applyGameCaptureSettings();
+	const uint32_t lim = (1u << trackCount()) - 1;
+	uint32_t desk = 0, mic = 0, game = 0;
+	for (const AudioInput &a : cfg_.audio_inputs) {
+		if (a.type == "obs_desktop")
+			desk = inputMask(a, lim);
+		else if (a.type == "obs_mic")
+			mic = inputMask(a, lim);
+		else if (a.type == "game")
+			game = inputMask(a, lim);
+	}
+	applyGameCaptureSettings(game);
 	for (uint32_t ch = 1; ch <= 6; ch++) {
 		obs_source_t *src = obs_get_output_source(ch);
 		if (!src)
 			continue;
 		if (obs_source_get_output_flags(src) & OBS_SOURCE_AUDIO) {
-			uint32_t bits;
-			if (ch <= 2) // desktop audio: full mix only
-				bits = 0x1;
-			else if (!cfg_.record_mic)
-				bits = 0;
-			else
-				bits = cfg_.separate_audio_tracks ? 0x5 : 0x1; // mic: mix (+ track 3 when separate)
+			uint32_t bits = ch <= 2 ? desk : mic; // channels 1-2 desktop, 3-6 aux/mic
 			uint32_t cur = obs_source_get_audio_mixers(src);
-			uint32_t nw = (cur & ~0x7u) | bits;
+			uint32_t nw = (cur & ~lim) | bits;
 			if (nw != cur) {
 				obs_source_set_audio_mixers(src, nw);
 				ar_log("audio channel %u mixers 0x%x -> 0x%x", ch, cur, nw);
@@ -1166,6 +1475,7 @@ void Controller::applyAudioRouting()
 		}
 		obs_source_release(src);
 	}
+	applyAuxSources(lim);
 }
 
 void Controller::applySystemSettings()
@@ -1450,8 +1760,7 @@ void Controller::applyConfig(const Config &c)
 		} else if (outDiff && replayBusy()) {
 			requestRestart("settings changed");
 		}
-		if (!anyOut())
-			applyAudioRouting();
+		applyAudioRouting(); // masks/inputs apply live; track count changes restart via outDiff
 		bool trig = old.start_trigger != c.start_trigger || old.capture_mode != c.capture_mode ||
 			    old.stop_on_game_exit != c.stop_on_game_exit || old.excluded != c.excluded;
 		onGameStateChanged("settings changed"); // refreshes visibility, hooks/exclusion effects
@@ -1557,22 +1866,28 @@ QString Controller::setCanvasToMonitor(int fps)
 
 // ------------------------------------------------------------------ GUI glue
 
-void Controller::showDialog()
+void Controller::setPage(SettingsPage *p)
+{
+	page_ = p;
+}
+
+void Controller::showSettings()
 {
 	if (shut_)
 		return;
-	if (!dialog_) {
-		QWidget *parent = static_cast<QWidget *>(obs_frontend_get_main_window());
-		dialog_ = new SettingsDialog(parent);
+	QWidget *mw = static_cast<QWidget *>(obs_frontend_get_main_window());
+	QAction *a = mw ? mw->findChild<QAction *>("action_Settings") : nullptr;
+	if (!a) {
+		ar_log("OBS Settings action not found");
+		return;
 	}
-	dialog_->reloadFromConfig();
-	dialog_->show();
-	dialog_->raise();
-	dialog_->activateWindow();
+	open_page_ = true;
+	a->trigger(); // modal: returns when the Settings dialog closes
+	open_page_ = false;
 }
 
 void Controller::notifyStatus()
 {
-	if (dialog_ && dialog_->isVisible())
-		dialog_->refreshStatus();
+	if (page_ && page_->isVisible())
+		page_->refreshStatus();
 }

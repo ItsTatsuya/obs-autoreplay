@@ -1,6 +1,21 @@
 #pragma once
 #include <QString>
 #include <QStringList>
+#include <QList>
+#include <cstdint>
+
+struct AudioInput {
+	QString name;   // user label
+	QString type;   // obs_desktop | obs_mic | game | output_device | input_device | app
+	QString device; // device_id (output_device/input_device) or exe file name (app); empty otherwise
+	uint32_t tracks = 0; // bit i = track i+1
+	bool enabled = true;
+	bool operator==(const AudioInput &o) const
+	{
+		return name == o.name && type == o.type && device == o.device && tracks == o.tracks && enabled == o.enabled;
+	}
+	bool operator!=(const AudioInput &o) const { return !(*this == o); }
+};
 
 struct Config {
 	QString start_trigger = "obs_start"; // obs_start | game_launch | manual
@@ -10,7 +25,9 @@ struct Config {
 	QString excluded;
 	QString output_dir;
 	bool rename_clips = true;
-	bool save_sound = true;
+	bool save_sound = true; // legacy (pre 2.5); migrated to notify_sound
+	QString notify_sound = "chime"; // chime | pop | system | off
+	int notify_volume = 70;            // 0..100
 	int replay_seconds = 300;
 	int replay_max_mb = 3000;
 	QString encoder = "obs_nvenc_h264_tex";
@@ -23,8 +40,8 @@ struct Config {
 	bool quick_enabled = true;
 	int quick_seconds = 30;
 	// audio
-	bool separate_audio_tracks = true;
-	bool record_mic = true;
+	QStringList track_names = {"Full mix", "Game", "Microphone"}; // 1..6 entries
+	QList<AudioInput> audio_inputs;
 	// rate control / video
 	QString rate_mode = "cqp"; // cqp | vbr
 	int target_mbps = 50;
@@ -42,6 +59,8 @@ struct Config {
 	static QString defaultExcluded();
 	static QString defaultOutputDir();
 	QStringList excludedList() const;
+	int trackCount() const { return qBound(1, (int)track_names.size(), 6); }
+	static QList<AudioInput> defaultAudioInputs();
 	// true when the shared encoders must be recreated for the change to take effect
 	bool encoderParamsDiffer(const Config &o) const;
 	// true when a running replay output must be recreated for the change to take effect (superset of the above)
