@@ -4,7 +4,6 @@
 // SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) so the toast can be screenshotted.
 #include "overlay.hpp"
 
-#include <QElapsedTimer>
 #include <QFontMetrics>
 #include <QGuiApplication>
 #include <QIcon>
@@ -34,10 +33,7 @@ namespace Overlay {
 namespace {
 
 constexpr int kMargin = 24; // distance from the screen work-area edge
-constexpr int kFadeInMs = 150;
-constexpr int kFadeOutMs = 250;
 constexpr int kDefaultMs = 3000;
-constexpr int kSlidePx = 16;
 constexpr int kMinW = 200;
 constexpr int kMaxW = 460;
 constexpr int kToastH = 56;  // card height (one line)
@@ -89,49 +85,40 @@ public:
 		setAttribute(Qt::WA_ShowWithoutActivating);
 		setAttribute(Qt::WA_NoSystemBackground);
 		setFocusPolicy(Qt::NoFocus);
-		m_tick.setInterval(16);
-		connect(&m_tick, &QTimer::timeout, this, [this] { step(); });
 		m_hold.setSingleShot(true);
-		connect(&m_hold, &QTimer::timeout, this, [this] { beginOut(); });
+		connect(&m_hold, &QTimer::timeout, this, [this] { dismiss(); });
 	}
 
 	void present(Kind k, const QString &title, const QString &detail, int durationMs, const QPoint &anchor,
 		     bool anchorRight, bool anchorBottom)
 	{
 		m_kind = k;
-		m_title = title;
-		m_duration = durationMs;
 		m_anchor = anchor;
 		m_right = anchorRight;
 		m_bottom = anchorBottom;
-		layoutContent(detail);
+		layoutContent(title, detail);
 
-		m_tick.stop();
 		m_hold.stop();
-		m_phase = Phase::In;
-		m_clock.restart();
-		place(0.0);
-		setWindowOpacity(0.0);
+		place();
 		show();
 		applyNative(this);
-		m_tick.start();
+		update(); // a toast re-shown while visible must repaint its new content
+		m_hold.start(durationMs);
 	}
 
-	// Move to a new anchor (corner changed) without restarting the timers.
+	// Move to a new anchor (corner changed); the hold timer keeps running.
 	void reanchor(const QPoint &anchor, bool right, bool bottom)
 	{
 		m_anchor = anchor;
 		m_right = right;
 		m_bottom = bottom;
 		if (isVisible())
-			place(m_slide);
+			place();
 	}
 
 	void dismiss()
 	{
-		m_tick.stop();
 		m_hold.stop();
-		m_phase = Phase::Idle;
 		hide();
 	}
 
@@ -162,38 +149,29 @@ protected:
 
 		const int tx = kPad + kLogo + kSpace;
 		const int tw = int(disc.left()) - kSpace - tx;
-		const QFontMetrics tfm(titleFont());
-		const QFontMetrics dfm(detailFont());
 		const bool hasDetail = !m_detailElided.isEmpty();
-		const int blockH = tfm.height() + (hasDetail ? dfm.height() : 0);
+		const int blockH = m_titleH + (hasDetail ? m_detailH : 0);
 		const int y = (height() - blockH) / 2;
 		p.setPen(QColor(0xF4, 0xF5, 0xF7));
-		p.setFont(titleFont());
-		p.drawText(QRect(tx, y, tw, tfm.height()), Qt::AlignVCenter | Qt::AlignLeft,
-			   tfm.elidedText(m_title, Qt::ElideRight, tw));
+		p.setFont(m_titleFont);
+		p.drawText(QRect(tx, y, tw, m_titleH), Qt::AlignVCenter | Qt::AlignLeft, m_titleElided);
 		if (hasDetail) {
 			p.setPen(QColor(0x9A, 0x9D, 0xA6));
-			p.setFont(detailFont());
-			p.drawText(QRect(tx, y + tfm.height(), tw, dfm.height()), Qt::AlignVCenter | Qt::AlignLeft,
+			p.setFont(m_detailFont);
+			p.drawText(QRect(tx, y + m_titleH, tw, m_detailH), Qt::AlignVCenter | Qt::AlignLeft,
 				   m_detailElided);
 		}
 	}
 
 private:
-	enum class Phase { Idle, In, Hold, Out };
-
-	// The OBS logo, taken from OBS's application window icon (so no copy of the artwork is shipped); falls
-	// back to a drawn replay mark when no application icon is set.
+	// The OBS logo, taken from OBS's application window icon (so no copy of the artwork is shipped) and cached
+	// in layoutContent(); falls back to a drawn replay mark when no application icon is set.
 	void drawBrand(QPainter &p, const QPointF &c) const
 	{
-		const QIcon icon = QGuiApplication::windowIcon();
-		if (!icon.isNull()) {
-			const QPixmap px = icon.pixmap(QSize(kLogo, kLogo), devicePixelRatioF());
-			if (!px.isNull()) {
-				p.setRenderHint(QPainter::SmoothPixmapTransform);
-				p.drawPixmap(QRectF(c.x() - kLogo / 2.0, c.y() - kLogo / 2.0, kLogo, kLogo), px, px.rect());
-				return;
-			}
+		if (!m_logo.isNull()) {
+			p.setRenderHint(QPainter::SmoothPixmapTransform);
+			p.drawPixmap(QRectF(c.x() - kLogo / 2.0, c.y() - kLogo / 2.0, kLogo, kLogo), m_logo, m_logo.rect());
+			return;
 		}
 		drawReplayMark(p, c);
 	}
@@ -256,69 +234,47 @@ private:
 		return f;
 	}
 
-	void layoutContent(const QString &detail)
+	// Sizes the toast and caches everything paintEvent needs (fonts, elided text, logo).
+	void layoutContent(const QString &title, const QString &detail)
 	{
-		const QFontMetrics tfm(titleFont());
-		const QFontMetrics dfm(detailFont());
+		m_titleFont = titleFont();
+		m_detailFont = detailFont();
+		const QFontMetrics tfm(m_titleFont);
+		const QFontMetrics dfm(m_detailFont);
+		m_titleH = tfm.height();
+		m_detailH = dfm.height();
 		const int fixed = kPad + kLogo + kSpace + kSpace + kDisc + kPad;
-		int textW = tfm.horizontalAdvance(m_title);
+		int textW = tfm.horizontalAdvance(title);
 		if (!detail.isEmpty())
 			textW = std::max(textW, dfm.horizontalAdvance(detail));
 		const int w = std::clamp(fixed + textW + 2, kMinW, kMaxW);
-		m_detailElided = detail.isEmpty() ? QString() : dfm.elidedText(detail, Qt::ElideRight, w - fixed);
+		const int tw = w - fixed;
+		m_titleElided = tfm.elidedText(title, Qt::ElideRight, tw);
+		m_detailElided = detail.isEmpty() ? QString() : dfm.elidedText(detail, Qt::ElideRight, tw);
+		const QIcon icon = QGuiApplication::windowIcon();
+		// toasts always appear on the primary screen, so render the logo for its pixel ratio
+		const QScreen *scr = QGuiApplication::primaryScreen();
+		const qreal dpr = scr ? scr->devicePixelRatio() : 1.0;
+		m_logo = icon.isNull() ? QPixmap() : icon.pixmap(QSize(kLogo, kLogo), dpr);
 		setFixedSize(w, detail.isEmpty() ? kToastH : kToastH2);
 	}
 
-	// slide: 0 = fully offset, 1 = rest position. Slides in from the screen edge.
-	void place(qreal slide)
+	// Rest position at the anchor.
+	void place()
 	{
-		m_slide = slide;
-		const int off = int((1.0 - slide) * kSlidePx);
 		int x = m_right ? m_anchor.x() - width() : m_anchor.x();
 		int y = m_bottom ? m_anchor.y() - height() : m_anchor.y();
-		y += m_bottom ? off : -off;
 		move(x, y);
 	}
 
-	void step()
-	{
-		const qint64 e = m_clock.elapsed();
-		if (m_phase == Phase::In) {
-			qreal t = std::min<qreal>(1.0, qreal(e) / kFadeInMs);
-			qreal s = 1.0 - (1.0 - t) * (1.0 - t); // ease-out
-			setWindowOpacity(s);
-			place(s);
-			if (t >= 1.0) {
-				m_tick.stop();
-				m_phase = Phase::Hold;
-				m_hold.start(m_duration);
-			}
-		} else if (m_phase == Phase::Out) {
-			qreal t = std::min<qreal>(1.0, qreal(e) / kFadeOutMs);
-			setWindowOpacity(1.0 - t);
-			if (t >= 1.0)
-				dismiss();
-		} else {
-			m_tick.stop();
-		}
-	}
-
-	void beginOut()
-	{
-		m_phase = Phase::Out;
-		m_clock.restart();
-		m_tick.start();
-	}
-
 	Kind m_kind = Kind::Clip;
-	QString m_title, m_detailElided;
-	int m_duration = kDefaultMs;
+	QString m_titleElided, m_detailElided;
+	QFont m_titleFont, m_detailFont;
+	int m_titleH = 0, m_detailH = 0;
+	QPixmap m_logo;
 	QPoint m_anchor;
 	bool m_right = true, m_bottom = false;
-	qreal m_slide = 1.0;
-	Phase m_phase = Phase::Idle;
-	QTimer m_tick, m_hold;
-	QElapsedTimer m_clock;
+	QTimer m_hold;
 };
 
 struct State {

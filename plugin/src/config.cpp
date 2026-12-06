@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "common.hpp"
+#include "naming.hpp"
 #include <QDir>
 
 QString Config::defaultExcluded()
@@ -59,12 +60,6 @@ static AudioInput mkInput(const char *name, const char *type, uint32_t tracks, b
 	a.tracks = tracks;
 	a.enabled = enabled;
 	return a;
-}
-
-QList<AudioInput> Config::defaultAudioInputs()
-{
-	return {mkInput("Desktop audio", "obs_desktop", 0x1), mkInput("Microphone", "obs_mic", 0x5),
-		mkInput("Game audio", "game", 0x2)};
 }
 
 static void loadAudio(Config &c, obs_data_t *d)
@@ -161,7 +156,6 @@ void loadConfig(Config &c, obs_data_t *d)
 	obs_data_set_default_int(d, "stop_grace_sec", 15);
 	obs_data_set_default_string(d, "excluded", U8(Config::defaultExcluded()));
 	obs_data_set_default_string(d, "output_dir", U8(Config::defaultOutputDir()));
-	obs_data_set_default_bool(d, "rename_clips", true);
 	obs_data_set_default_bool(d, "save_sound", true);
 	obs_data_set_default_int(d, "replay_seconds", 300);
 	obs_data_set_default_int(d, "replay_max_mb", 3000);
@@ -180,7 +174,6 @@ void loadConfig(Config &c, obs_data_t *d)
 	obs_data_set_default_int(d, "max_mbps", 80);
 	obs_data_set_default_string(d, "nvenc_preset", "p5");
 	obs_data_set_default_string(d, "output_scale", "canvas");
-	obs_data_set_default_bool(d, "per_game_folders", false);
 	obs_data_set_default_string(d, "process_priority", "above_normal");
 	obs_data_set_default_bool(d, "overlay_enabled", true);
 	obs_data_set_default_int(d, "overlay_corner", 1);
@@ -193,11 +186,10 @@ void loadConfig(Config &c, obs_data_t *d)
 	c.stop_grace_sec = (int)obs_data_get_int(d, "stop_grace_sec");
 	c.excluded = QString::fromUtf8(obs_data_get_string(d, "excluded"));
 	c.output_dir = QString::fromUtf8(obs_data_get_string(d, "output_dir"));
-	c.rename_clips = obs_data_get_bool(d, "rename_clips");
-	c.save_sound = obs_data_get_bool(d, "save_sound");
+	const bool saveSound = obs_data_get_bool(d, "save_sound"); // configs from before notify_sound existed
 	c.notify_sound = QString::fromUtf8(obs_data_get_string(d, "notify_sound"));
-	if (!obs_data_has_user_value(d, "notify_sound") && !c.save_sound)
-		c.notify_sound = "off"; // keep a pre-2.5 "no sound" choice
+	if (!obs_data_has_user_value(d, "notify_sound") && !saveSound)
+		c.notify_sound = "off"; // an old config (from before notify_sound existed) that had sound switched off
 	if (!QStringList{"chime", "pop", "system", "off"}.contains(c.notify_sound))
 		c.notify_sound = "chime";
 	c.notify_volume = qBound(0, (int)obs_data_get_int(d, "notify_volume"), 100);
@@ -227,7 +219,17 @@ void loadConfig(Config &c, obs_data_t *d)
 	c.output_scale = QString::fromUtf8(obs_data_get_string(d, "output_scale"));
 	if (!QStringList{"canvas", "1080", "1440", "720"}.contains(c.output_scale))
 		c.output_scale = "canvas";
-	c.per_game_folders = obs_data_get_bool(d, "per_game_folders");
+	if (obs_data_has_user_value(d, "name_file")) {
+		c.name_folder = QString::fromUtf8(obs_data_get_string(d, "name_folder"));
+		c.name_file = QString::fromUtf8(obs_data_get_string(d, "name_file"));
+	} else {
+		// migrate the old "rename clips" / "per-game folders" switches
+		bool per = obs_data_has_user_value(d, "per_game_folders") && obs_data_get_bool(d, "per_game_folders");
+		bool ren = !obs_data_has_user_value(d, "rename_clips") || obs_data_get_bool(d, "rename_clips");
+		const auto &pre = Naming::presets();
+		c.name_folder = per ? QString("{game}") : QString();
+		c.name_file = QString::fromUtf8((ren || per) ? pre[0].file : pre[3].file);
+	}
 	c.process_priority = QString::fromUtf8(obs_data_get_string(d, "process_priority"));
 	if (!QStringList{"normal", "above_normal", "high"}.contains(c.process_priority))
 		c.process_priority = "above_normal";
@@ -249,7 +251,6 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_set_int(d, "stop_grace_sec", c.stop_grace_sec);
 	obs_data_set_string(d, "excluded", U8(c.excluded));
 	obs_data_set_string(d, "output_dir", U8(c.output_dir));
-	obs_data_set_bool(d, "rename_clips", c.rename_clips);
 	obs_data_set_bool(d, "save_sound", c.notify_sound != "off");
 	obs_data_set_string(d, "notify_sound", c.notify_sound.toUtf8().constData());
 	obs_data_set_int(d, "notify_volume", c.notify_volume);
@@ -269,7 +270,11 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_set_int(d, "max_mbps", c.max_mbps);
 	obs_data_set_string(d, "nvenc_preset", U8(c.nvenc_preset));
 	obs_data_set_string(d, "output_scale", U8(c.output_scale));
-	obs_data_set_bool(d, "per_game_folders", c.per_game_folders);
+	obs_data_set_string(d, "name_folder", U8(c.name_folder));
+	obs_data_set_string(d, "name_file", U8(c.name_file));
+	// legacy keys are no longer written
+	obs_data_unset_user_value(d, "rename_clips");
+	obs_data_unset_user_value(d, "per_game_folders");
 	obs_data_set_string(d, "process_priority", U8(c.process_priority));
 	obs_data_set_bool(d, "overlay_enabled", c.overlay_enabled);
 	obs_data_set_int(d, "overlay_corner", c.overlay_corner);

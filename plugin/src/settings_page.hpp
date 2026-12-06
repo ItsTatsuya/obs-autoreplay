@@ -21,6 +21,7 @@ class QFormLayout;
 class QVBoxLayout;
 class QGridLayout;
 class HotkeyEdit;
+class TokenEdit;
 
 // The AutoReplay settings page, hosted as a page of the OBS Settings dialog. Edits are collected into a Config
 // and only applied through the dialog's Apply / OK buttons; the status group refreshes once a second while
@@ -29,8 +30,8 @@ class SettingsPage : public QWidget {
 public:
 	explicit SettingsPage(QWidget *parent);
 	void reloadFromConfig();
-	void refreshStatus();
-	bool dirty() const { return dirty_; }
+	void refreshStatus(bool fromTick = false); // the 1 s tick skips work that cannot have changed
+	bool dirty(); // true when the page differs from what was loaded (settles a pending check first)
 	void applyNow();
 	void discard();
 	std::function<void()> onDirty;
@@ -71,9 +72,21 @@ private:
 
 	Config collect() const;
 	void markDirty();
+	void recheckDirty();
+	bool differsFromLoaded() const;
+	static QString configSnapshot(const Config &c);
 	void setDirty(bool d);
 	void updateVisibility();
 	void updateQualityLabel();
+	void syncNamingCombo();
+	void updateNamingPreview();
+	void onNamingEdited();
+	QString folderPattern() const;
+	void setFolderPattern(const QString &pattern);
+	void setSubCount(int n);
+	void removeSubfolder(int k);
+	void insertNamingToken(const QString &key);
+	Naming::NameContext namingContext() const;
 	void syncPresetCombo();
 	void selectCombo(QComboBox *cb, const QString &data);
 	void showRow(QWidget *field, bool on);
@@ -99,6 +112,11 @@ private:
 
 	bool loading_ = false;
 	bool dirty_ = false;
+	bool recheck_ = false;   // a dirty check is queued
+	QDateTime exampleTime_;  // time shown in the naming preview; fixed since the page was loaded / shown
+	QString mutedColor_;     // muted label color last applied
+	QList<QPair<QString, QString>> monitorChoices_;
+	QString baseline_;       // configSnapshot(collect()) right after the last load
 	bool customForced_ = false;
 
 	// status
@@ -109,12 +127,20 @@ private:
 	// instant replay / clips
 	QComboBox *cmbScenes_, *cmbTrigger_, *cmbMode_, *cmbMonitor_;
 	QLabel *lblScenesHint_ = nullptr, *lblInputsOwn_ = nullptr;
-	QCheckBox *chkStopExit_, *chkQuick_, *chkRename_, *chkPerGame_;
+	QCheckBox *chkStopExit_, *chkQuick_;
 	QSpinBox *spnGrace_, *spnSeconds_, *spnMb_, *spnQuick_;
 	QLabel *lblGraceAfter_ = nullptr, *lblQuickLen_ = nullptr;
 	QLineEdit *edtDir_;
+	// clip naming
+	QComboBox *cmbNaming_ = nullptr;
+	static constexpr int SUB_MAX = 4;
+	TokenEdit *edtSub_[SUB_MAX] = {}, *edtFile_ = nullptr, *lastTok_ = nullptr;
+	QWidget *subRow_[SUB_MAX] = {}, *wAddSub_ = nullptr;
+	int subCount_ = 1;
+	QLabel *lblSaves_ = nullptr, *lblNameWarn_ = nullptr;
 	// video
-	QComboBox *cmbEncoder_, *cmbPreset_, *cmbRate_, *cmbNvPreset_, *cmbScale_, *cmbFps_;
+	QComboBox *cmbEncoder_, *cmbPreset_, *cmbRate_, *cmbNvPreset_, *cmbFps_;
+	QComboBox *cmbScale_ = nullptr;
 	QSlider *sldQuality_;
 	QLabel *lblQuality_;
 	QSpinBox *spnTarget_, *spnMax_;

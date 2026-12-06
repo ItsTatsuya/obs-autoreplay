@@ -12,7 +12,7 @@ Start OBS, play, and press a hotkey when something happens: the last few minutes
 
 - **Always-on instant replay.** Its own replay buffer, separate from OBS's built-in one, starts with OBS, when a game launches, or only by hotkey.
 - **Game or desktop, automatically.** It records the fullscreen game while one is running and the desktop otherwise. Switching hides or shows a source, so the encoder never restarts and the buffer is never cut.
-- **Clips named after the game,** e.g. `Deadlock 2026.12.04 - 19.22.56.mp4`, with optional per-game folders.
+- **Clips named the way you like,** by default after the game, e.g. `Deadlock 2026.12.04 - 19.22.56.mp4`, with optional subfolders (per game, per month, ...).
 - **Quick clip.** A second, shorter buffer (30 s by default) with its own hotkey.
 - **One encoder for everything.** One hardware encoder (NVENC, AMF or Quick Sync, with x264 as a fallback) feeds the replay, the quick clip and full recordings, so extra outputs cost almost nothing.
 - **Recording and screenshots.** Recordings are crash-safe (hybrid MP4). Screenshots are named and filed like clips.
@@ -98,24 +98,22 @@ The main page shows what most people need. Everything technical sits under **Adv
 | **Stop when the game exits** | Stops the replay a set time after the game closes (shown when replay starts with a game). |
 | **Quick clip** | Enables the second, shorter buffer and sets its length. |
 | **Output folder** | Where clips, recordings and screenshots go. |
-| **Rename clips after the game** | `<Game> YYYY.MM.DD - HH.MM.SS.mp4` instead of OBS's default names. |
-| **Per-game folders** | Puts each game's files in `<output folder>\<Game>\`. |
+| **Naming** | A preset (*Game and date*, *One folder per game*, *Folder per month, then per game*, *Same as OBS*) that fills in **Subfolder** and **File name**. Both fields mix normal text with tokens (game, replay/clip, date and time parts, FPS, resolution, clip length): click an **Insert** button or drag it into a field, click a token in a field to change its case, or hover it and press the red **×** to remove it. Press **Add subfolder** to go one folder deeper (up to four levels, each in its own **Subfolder** row). **Saves as** shows an example path. |
 | **Quality** | *Balanced*, *High*, *Ultra* or *Custom*. Custom shows rate control (CQP or VBR), quality or bitrates, and the NVENC preset. |
 | **Notifications** | Pop-up on/off and its screen corner; sound (*Chime*, *Pop*, *Windows sound* or *Off*) and volume; a button to try it out. |
 | **Hotkeys** | See [Hotkeys](#hotkeys). |
 | *Advanced:* **Encoding** | Encoder, output resolution, a button that sets OBS's canvas to your monitor's resolution, and the memory limit for the buffer. |
 | *Advanced:* **Audio** | Audio bitrate, the number of tracks and their names. |
 | *Advanced:* **Audio inputs** | Which sources are recorded, and on which tracks. |
-| *Advanced:* **Other** | OBS process priority, whether to switch to the AutoReplay scene on startup, apps that never count as a game (browsers, Discord, video players, … are listed by default), and live performance numbers. |
+| *Advanced:* **Other** | OBS process priority (*High* can take CPU time away from your game; *Normal* leaves OBS's own setting alone), whether to switch to the AutoReplay scene on startup, apps that never count as a game (browsers, Discord, video players, … are listed by default), and live performance numbers. |
 
 ## Files
 
 | What | Where / name |
 |---|---|
-| Replay clips | `<output folder>\<Game> 2026.12.04 - 19.22.56.mp4` |
-| Quick clips | `… (clip).mp4` |
-| Recordings | `… (recording).mp4` |
-| Screenshots | `<output folder>\<Game> 2026.12.04 - 19.22.56.png` |
+| Replay clips | `<output folder>\<Game> 2026.12.04 - 19.22.56.mp4` (with the default naming) |
+| Quick clips, recordings | Same naming; the *Replay / Clip* token says which it is (`Replay`, `Clip`, `Recording`) |
+| Screenshots | Same naming, as `.png` |
 | Settings | `%APPDATA%\obs-studio\plugin_config\obs-autoreplay\config.json` |
 | Log | OBS's log (**Help → Log Files**); plugin lines start with `[AutoReplay]` |
 
@@ -149,6 +147,9 @@ plugin/      the plugin (C++20, Qt 6, CMake)
     controller.*        outputs, encoders, sources, game detection, hotkeys
     config.*            settings model and JSON load/save
     settings_page.*     the AutoReplay page in OBS Settings
+    dock.*              the AutoReplay dock (manual controls)
+    naming.*            clip naming patterns: parsing and expansion
+    token_edit.*        the pattern fields with token pills (TokenEdit, TokenButton, FlowLayout)
     overlay.*           the "clip saved" toast
     sound.*             notification sounds (synthesised, no files shipped)
   data/locale/          strings
