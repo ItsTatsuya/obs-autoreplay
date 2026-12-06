@@ -107,7 +107,8 @@ private:
 	QWidget *statusBox_;
 
 	// instant replay / clips
-	QComboBox *cmbTrigger_, *cmbMode_, *cmbMonitor_;
+	QComboBox *cmbScenes_, *cmbTrigger_, *cmbMode_, *cmbMonitor_;
+	QLabel *lblScenesHint_ = nullptr, *lblInputsOwn_ = nullptr;
 	QCheckBox *chkStopExit_, *chkQuick_, *chkRename_, *chkPerGame_;
 	QSpinBox *spnGrace_, *spnSeconds_, *spnMb_, *spnQuick_;
 	QLabel *lblGraceAfter_ = nullptr, *lblQuickLen_ = nullptr;

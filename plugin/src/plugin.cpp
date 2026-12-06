@@ -44,6 +44,7 @@ bool obs_module_load(void)
 	blog(LOG_INFO, AR_TAG "plugin loaded (version " AR_VERSION ")");
 	Controller::get().init();
 	obs_frontend_add_event_callback(frontend_event, nullptr);
+	Controller::get().addDock();
 	QAction *action = static_cast<QAction *>(obs_frontend_add_tools_menu_qaction(obs_module_text("AutoReplay.Menu")));
 	if (action)
 		QObject::connect(action, &QAction::triggered, [] { Controller::get().showSettings(); });

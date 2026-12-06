@@ -170,6 +170,7 @@ void loadConfig(Config &c, obs_data_t *d)
 	obs_data_set_default_int(d, "audio_bitrate", 192);
 	obs_data_set_default_bool(d, "switch_scene", true);
 	obs_data_set_default_string(d, "monitor_id", "");
+	obs_data_set_default_string(d, "scene_mode", "plugin");
 	obs_data_set_default_bool(d, "quick_enabled", true);
 	obs_data_set_default_int(d, "quick_seconds", 30);
 	obs_data_set_default_bool(d, "separate_audio_tracks", true); // legacy, migration only
@@ -207,6 +208,9 @@ void loadConfig(Config &c, obs_data_t *d)
 	c.audio_bitrate = (int)obs_data_get_int(d, "audio_bitrate");
 	c.switch_scene = obs_data_get_bool(d, "switch_scene");
 	c.monitor_id = QString::fromUtf8(obs_data_get_string(d, "monitor_id"));
+	c.scene_mode = QString::fromUtf8(obs_data_get_string(d, "scene_mode"));
+	if (c.scene_mode != "plugin" && c.scene_mode != "own")
+		c.scene_mode = "plugin";
 	c.quick_enabled = obs_data_get_bool(d, "quick_enabled");
 	c.quick_seconds = qBound(5, (int)obs_data_get_int(d, "quick_seconds"), 600);
 	loadAudio(c, d);
@@ -256,6 +260,7 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_set_int(d, "audio_bitrate", c.audio_bitrate);
 	obs_data_set_bool(d, "switch_scene", c.switch_scene);
 	obs_data_set_string(d, "monitor_id", U8(c.monitor_id));
+	obs_data_set_string(d, "scene_mode", U8(c.scene_mode));
 	obs_data_set_bool(d, "quick_enabled", c.quick_enabled);
 	obs_data_set_int(d, "quick_seconds", c.quick_seconds);
 	storeAudio(c, d);
