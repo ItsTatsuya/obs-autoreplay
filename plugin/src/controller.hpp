@@ -1,6 +1,7 @@
 #pragma once
 #include "common.hpp"
 #include "config.hpp"
+#include "naming.hpp"
 #include <QPointer>
 #include <QTimer>
 #include <QList>
@@ -52,8 +53,10 @@ public:
 	QString recordingText() const;
 	QString pendingNotice() const;
 	QString sceneNotice() const; // own-scenes mode: warning when no Game Capture source is found
+	QString encoderNotice() const; // warning when the chosen encoder is missing and another one is used
 	QStringList perfLines() const;
 	QString currentGameName() const;
+	Naming::NameContext previewNameContext(const QString &scale) const; // example values for the naming preview; scale = output scale to show
 	QString encoderName() const;
 	QString lastClip() const { return last_clip_; }
 	QList<QPair<QString, QString>> availableEncoders() const; // id, friendly name
@@ -63,6 +66,8 @@ public:
 	HotkeyCombo hotkeyCombo(int idx) const;               // first binding, empty if none
 	void setHotkeyCombo(int idx, const HotkeyCombo &c);   // replaces all bindings (persisted on the next persist())
 	static QString comboText(const HotkeyCombo &c);       // "Ctrl+Alt+;"
+	void hotkeysMayHaveChanged(); // e.g. OBS's own Hotkeys page was edited: refresh the cached texts and the dock
+	QString hotkeyText(int idx) const;                    // comboText(hotkeyCombo(idx)), cached until a hotkey changes
 	static HotkeyCombo comboFromVirtualKey(int vk, bool ctrl, bool alt, bool shift, bool win);
 	void setHotkeysSuspended(bool s) { hk_suspended_ = s; } // while the settings page captures a combo
 
@@ -82,7 +87,7 @@ public:
 private:
 	struct Hooked {
 		bool on = false;
-		QString exe, title, cls;
+		QString exe, title;
 	};
 
 	enum Slot { S_MAIN = 0, S_QUICK = 1, S_REC = 2, S_COUNT = 3 };
@@ -93,7 +98,8 @@ private:
 		std::unique_ptr<SigCtx> sig;
 		time_t started = 0;
 		QString path; // recording target file
-		QString name; // recording game/desktop name
+		Naming::Patterns names;      // recording: naming patterns at start, so a later settings change cannot affect the rename
+		Naming::NameContext nameCtx; // recording: game, start time, fps and size at start
 	};
 	bool slotOn(int i) const { return slots_[i].st == State::Starting || slots_[i].st == State::Active; }
 	bool replayBusy() const { return slots_[S_MAIN].st != State::Stopped || slots_[S_QUICK].st != State::Stopped; }
@@ -124,12 +130,18 @@ private:
 	void clearAuxSources();
 	void applySystemSettings();
 	void fail(const QString &title, const QString &detail = QString());
-	QString targetDir(const QString &name) const;
+	// scale: output scale for {res}; empty = the configured one
+	Naming::NameContext nameContext(const QString &type, const QString &game, const QDateTime &when, int lenSec,
+					const QString &scale = QString()) const;
+	Naming::Patterns patterns() const { return {cfg_.name_folder, cfg_.name_file}; }
+	QString libraryPath(const Naming::Patterns &p, const Naming::NameContext &ctx, const QString &ext, bool unique) const;
 	QString uniquePath(const QString &dir, const QString &base, const QString &ext) const;
-	QString moveToLibrary(const QString &path, const QString &name, const QString &suffix, bool always);
+	// where path belongs under patterns p (folders created, free name picked); path itself when already there
+	QString libraryTarget(const Naming::Patterns &p, const QString &path, const Naming::NameContext &ctx) const;
 
 	// trigger / game logic
 	bool isExcluded(const QString &exe) const;
+	const QStringList &excludedList() const;
 	bool gameActive() const { return hooked_.on && !isExcluded(hooked_.exe); }
 	QString effectiveTrigger() const;
 	void applyVisibility(const QString &reason);
@@ -166,7 +178,6 @@ private:
 	static QString friendlyName(const QString &title, const QString &exe);
 
 	Config cfg_;
-	State state_ = State::Stopped;
 	bool loaded_ = false, setup_done_ = false, shut_ = false;
 	bool restart_after_stop_ = false;
 	bool pending_enc_ = false; // encoder changes waiting for the recording to stop
@@ -184,6 +195,10 @@ private:
 	};
 	QList<AuxSrc> aux_; // plugin-owned audio sources on output channels >= AUX_FIRST_CHANNEL
 	QString active_encoder_;
+	mutable QStringList excluded_; // cfg_.excluded split, for the configured string excluded_for_
+	mutable QString excluded_for_;
+	mutable QString eff_encoder_, eff_for_; // effectiveEncoder() result for the configured encoder eff_for_
+	uint32_t prio_applied_ = 0; // process priority class the plugin last set; 0 = never changed it
 	QString last_clip_, last_rec_;
 	bool overlay_ready_ = false;
 	QTimer grace_timer_;
@@ -210,9 +225,11 @@ private:
 	int last_vis_ = -1;
 	obs_hotkey_id hk_ids_[5] = {OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID,
 				    OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
-	obs_data_t *saved_hotkeys_ = nullptr; // loaded config root (for hotkey bindings)
+	obs_data_t *saved_hotkeys_ = nullptr; // loaded config root, released once registerHotkeys read the bindings
 	bool hotkeys_registered_ = false;
 	bool hk_suspended_ = false;
+	mutable QString hk_text_[5];
+	mutable bool hk_text_valid_[5] = {};
 	QPointer<SettingsPage> page_;
 	QPointer<ReplayDock> dock_;
 	bool dock_registered_ = false;

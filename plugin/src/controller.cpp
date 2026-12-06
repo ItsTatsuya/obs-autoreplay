@@ -8,7 +8,7 @@
 #include <QDir>
 #include <QAction>
 #include <QApplication>
-#include <QCloseEvent>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QListWidget>
 #include <QMessageBox>
@@ -19,11 +19,68 @@
 #include <QFileInfo>
 #include <QMainWindow>
 #include <QStatusBar>
+#include <QThreadPool>
 #include <util/config-file.h>
 #include <util/windows/window-helpers.h>
 #include <windows.h>
 
 static void showSavedInStatusBar(const char *what, const QString &path);
+
+// Off-UI-thread file moves; shutdown waits for it so no task runs while the module unloads.
+static QThreadPool &filePool()
+{
+	static QThreadPool pool;
+	return pool;
+}
+
+// Moves `from` to `to`; when the name is taken it tries "name (2).ext", "(3)" ... Returns the final path, or an
+// empty string with the Win32 error in *err. Touches only its arguments, so it is safe on a pool thread.
+static QString moveUnique(const QString &from, const QString &to, DWORD *err)
+{
+	const QFileInfo fi(to);
+	const QString base = fi.path() + "/" + fi.completeBaseName();
+	const QString ext = fi.suffix().isEmpty() ? QString() : "." + fi.suffix();
+	QString target = to;
+	for (int i = 2;; i++) {
+		if (MoveFileExW((LPCWSTR)from.utf16(), (LPCWSTR)target.utf16(), MOVEFILE_COPY_ALLOWED))
+			return target;
+		*err = GetLastError();
+		if ((*err != ERROR_ALREADY_EXISTS && *err != ERROR_FILE_EXISTS) || i > 50)
+			return QString();
+		target = QDir::toNativeSeparators(base + " (" + QString::number(i) + ")" + ext);
+	}
+}
+
+// Moves a freshly written file to `target` on the file pool, then calls done(finalPath) on the UI thread
+// (finalPath is `from` when the move failed). Never called after the plugin shut down.
+static void moveAsync(const QString &from, const QString &target, std::function<void(const QString &)> done)
+{
+	filePool().start([from, target, done] {
+		DWORD err = 0;
+		const QString final = moveUnique(from, target, &err);
+		post_ui([from, final, err, done] {
+			if (final.isEmpty())
+				ar_warn("rename failed (error %lu), file left at %s", err, U8(from));
+			done(final.isEmpty() ? from : final);
+		});
+	});
+}
+
+// Size the encoder outputs at: the canvas output size, or scaled down to the chosen height.
+static void recordedSize(const obs_video_info &ovi, const QString &scale, int *w, int *h, bool *scaled = nullptr)
+{
+	*w = (int)ovi.output_width;
+	*h = (int)ovi.output_height;
+	if (scaled)
+		*scaled = false;
+	int th = scale == "canvas" ? 0 : scale.toInt();
+	if (th > 0 && (int)ovi.output_height > th) {
+		*w = (int)std::lround((double)ovi.output_width * th / ovi.output_height) & ~1;
+		*h = th & ~1;
+		if (scaled)
+			*scaled = true;
+	}
+}
 
 struct SigCtx {
 	int gen;
@@ -106,7 +163,7 @@ void fillVideoSettings(obs_data_t *s, const QString &id, const Config &c)
 		obs_data_set_string(s, "preset", U8(c.nvenc_preset)); // v2 encoders read "preset"
 		obs_data_set_string(s, "preset2", U8(c.nvenc_preset)); // legacy key
 		obs_data_set_string(s, "tune", "hq");
-		obs_data_set_string(s, "multipass", "qres");
+		obs_data_set_string(s, "multipass", "disabled");
 		if (id == "obs_nvenc_h264_tex")
 			obs_data_set_string(s, "profile", "high");
 		else if (id == "obs_nvenc_hevc_tex")
@@ -117,7 +174,7 @@ void fillVideoSettings(obs_data_t *s, const QString &id, const Config &c)
 		obs_data_set_string(s, "rate_control", vbr ? "VBR" : "CQP");
 		obs_data_set_int(s, "cqp", q);
 		obs_data_set_int(s, "bitrate", kbps); // AMF has no separate max bitrate property
-		obs_data_set_string(s, "preset", "quality");
+		obs_data_set_string(s, "preset", "balanced");
 		if (id.startsWith("h264")) {
 			obs_data_set_string(s, "profile", "high");
 			obs_data_set_int(s, "bf", 2);
@@ -258,6 +315,13 @@ void injectPage(QWidget *dlg)
 				pp->discard();
 		});
 	dlg->installEventFilter(new CloseGuard(dlg, page));
+	// OBS's Hotkeys page may have changed our bindings: refresh the dock tooltips on Apply / OK as well
+	// (connected after OBS's own handlers, so the new bindings are already in place).
+	for (auto which : {QDialogButtonBox::Apply, QDialogButtonBox::Ok})
+		if (QPushButton *b = bb->button(which))
+			QObject::connect(b, &QAbstractButton::clicked, page, [] { Controller::get().hotkeysMayHaveChanged(); });
+	if (auto *qd = qobject_cast<QDialog *>(dlg))
+		QObject::connect(qd, &QDialog::finished, qd, [] { Controller::get().hotkeysMayHaveChanged(); });
 
 	if (Controller::get().takeOpenFlag()) {
 		int row = list->count() - 1;
@@ -382,6 +446,7 @@ void Controller::shutdown()
 		return;
 	shut_ = true;
 	g_shutdown = true;
+	filePool().waitForDone(10000); // a screenshot still being copied across drives
 	if (dock_registered_) {
 		obs_frontend_remove_dock("obs-autoreplay-dock");
 		dock_registered_ = false;
@@ -457,6 +522,12 @@ void Controller::registerHotkeys()
 				obs_data_release(d);
 			}
 		}
+	}
+	for (bool &v : hk_text_valid_)
+		v = false;
+	if (saved_hotkeys_) { // only read above
+		obs_data_release(saved_hotkeys_);
+		saved_hotkeys_ = nullptr;
 	}
 	ar_log("hotkeys registered");
 }
@@ -548,7 +619,26 @@ void Controller::setHotkeyCombo(int idx, const HotkeyCombo &c)
 	}
 	obs_hotkey_load(hk_ids_[idx], arr); // replaces the existing bindings
 	obs_data_array_release(arr);
+	hk_text_valid_[idx] = false;
 	ar_log("hotkey %s set to %s", HOTKEYS[idx].id, c.isEmpty() ? "(none)" : U8(comboText(c)));
+}
+
+void Controller::hotkeysMayHaveChanged()
+{
+	for (bool &v : hk_text_valid_)
+		v = false;
+	notifyStatus();
+}
+
+QString Controller::hotkeyText(int idx) const
+{
+	if (idx < 0 || idx >= 5)
+		return QString();
+	if (!hk_text_valid_[idx]) {
+		hk_text_[idx] = comboText(hotkeyCombo(idx));
+		hk_text_valid_[idx] = true;
+	}
+	return hk_text_[idx];
 }
 
 QString Controller::comboText(const HotkeyCombo &c)
@@ -595,7 +685,16 @@ HotkeyCombo Controller::comboFromVirtualKey(int vk, bool ctrl, bool alt, bool sh
 bool Controller::isExcluded(const QString &exe) const
 {
 	QString e = exe.toLower();
-	return !e.isEmpty() && cfg_.excludedList().contains(e);
+	return !e.isEmpty() && excludedList().contains(e);
+}
+
+const QStringList &Controller::excludedList() const
+{
+	if (excluded_for_ != cfg_.excluded) { // both start empty, matching the empty list
+		excluded_ = cfg_.excludedList();
+		excluded_for_ = cfg_.excluded;
+	}
+	return excluded_;
 }
 
 QString Controller::effectiveTrigger() const
@@ -701,7 +800,6 @@ void Controller::onSourceHook(obs_source_t *src, bool on, const QString &exe, co
 	w.h.on = on;
 	w.h.exe = exe;
 	w.h.title = title;
-	w.h.cls = cls;
 	if (on) {
 		w.seq = ++hook_seq_;
 		ar_log("game_capture \"%s\" HOOKED exe=%s title=\"%s\" class=%s excluded=%s", U8(w.name), U8(exe),
@@ -747,11 +845,9 @@ void Controller::queryHooked(int idx, obs_source_t *src)
 		if (calldata_bool(&cd, "hooked")) {
 			const char *e = calldata_string(&cd, "executable");
 			const char *t = calldata_string(&cd, "title");
-			const char *c = calldata_string(&cd, "class");
 			w.h.on = true;
 			w.h.exe = QString::fromUtf8(e ? e : "");
 			w.h.title = QString::fromUtf8(t ? t : "");
-			w.h.cls = QString::fromUtf8(c ? c : "");
 			w.seq = ++hook_seq_;
 			ar_log("game_capture \"%s\" already hooked: exe=%s", U8(w.name), U8(w.h.exe));
 		} else {
@@ -790,16 +886,40 @@ void Controller::graceElapsed()
 
 // ------------------------------------------------------------------ output lifecycle
 
+// The configured encoder, or the first available one when it is missing. Cached per configured encoder, so the
+// fallback is worked out and logged once.
 QString Controller::effectiveEncoder() const
 {
-	if (encoderRegistered(U8(cfg_.encoder)))
-		return cfg_.encoder;
+	if (!eff_encoder_.isEmpty() && eff_for_ == cfg_.encoder)
+		return eff_encoder_;
+	eff_for_ = cfg_.encoder;
+	if (encoderRegistered(U8(cfg_.encoder))) {
+		eff_encoder_ = cfg_.encoder;
+		return eff_encoder_;
+	}
+	eff_encoder_ = "obs_x264";
 	for (const Cand &c : ENCODERS)
 		if (encoderRegistered(c.id)) {
-			ar_warn("encoder %s not available, falling back to %s", U8(cfg_.encoder), c.id);
-			return c.id;
+			eff_encoder_ = c.id;
+			break;
 		}
-	return "obs_x264";
+	ar_warn("encoder %s not available, falling back to %s", U8(cfg_.encoder), U8(eff_encoder_));
+	return eff_encoder_;
+}
+
+QString Controller::encoderNotice() const
+{
+	const QString eff = effectiveEncoder();
+	if (eff == cfg_.encoder)
+		return QString();
+	QString name = eff;
+	for (const Cand &c : ENCODERS)
+		if (eff == c.id)
+			name = QString::fromUtf8(c.name);
+	QString msg = QString("Your selected encoder isn't available; recording with %1 instead.").arg(name);
+	if (eff == "obs_x264")
+		msg += " x264 uses the CPU and may affect game performance.";
+	return msg;
 }
 
 QList<QPair<QString, QString>> Controller::availableEncoders() const
@@ -878,13 +998,45 @@ void Controller::fail(const QString &title, const QString &detail)
 	ar_warn("%s%s%s", U8(title), detail.isEmpty() ? "" : ": ", U8(detail));
 }
 
-QString Controller::targetDir(const QString &name) const
+Naming::NameContext Controller::nameContext(const QString &type, const QString &game, const QDateTime &when,
+					     int lenSec, const QString &scale) const
 {
+	Naming::NameContext c;
+	c.type = type;
+	c.game = game;
+	c.when = when;
+	c.lenSec = lenSec;
+	obs_video_info ovi;
+	if (obs_get_video_info(&ovi)) {
+		if (ovi.fps_den)
+			c.fps = (double)ovi.fps_num / ovi.fps_den;
+		recordedSize(ovi, scale.isEmpty() ? cfg_.output_scale : scale, &c.width, &c.height);
+	}
+	return c;
+}
+
+Naming::NameContext Controller::previewNameContext(const QString &scale) const
+{
+	QString game = gameActive() ? friendlyName(hooked_.title, hooked_.exe)
+		       : !last_game_.isEmpty() ? last_game_
+					       : QString("Deadlock");
+	return nameContext("Replay", game, QDateTime::currentDateTime(), cfg_.replay_seconds, scale);
+}
+
+// Path for a file under the output folder, following the naming patterns. With `unique` the folders are
+// created and a free name is picked.
+QString Controller::libraryPath(const Naming::Patterns &p, const Naming::NameContext &ctx, const QString &ext,
+				bool unique) const
+{
+	Naming::Result r = Naming::expand(p.folder, p.file, ctx);
 	QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
-	if (cfg_.per_game_folders && !name.isEmpty())
-		dir += "/" + name;
-	QDir().mkpath(dir);
-	return dir;
+	for (const QString &f : r.folders)
+		dir += "/" + f;
+	if (!unique)
+		return QDir::toNativeSeparators(dir + "/" + r.file + "." + ext);
+	if (!QDir().mkpath(dir))
+		ar_warn("could not create folder %s", U8(QDir::toNativeSeparators(dir)));
+	return uniquePath(dir, r.file, ext);
 }
 
 QString Controller::uniquePath(const QString &dir, const QString &base, const QString &ext) const
@@ -923,17 +1075,7 @@ bool Controller::ensureEncoders()
 	}
 	if (!ok) {
 		ar_warn("failed to create encoders (venc=%p)", (void *)venc_);
-		releaseEncodersIfIdle();
-		for (int t = 0; t < 6; t++)
-			if (aenc_[t]) {
-				obs_encoder_release(aenc_[t]);
-				aenc_[t] = nullptr;
-			}
-		enc_tracks_ = 0;
-		if (venc_) {
-			obs_encoder_release(venc_);
-			venc_ = nullptr;
-		}
+		releaseEncodersIfIdle(); // no output exists yet, so this releases whatever was created
 		return false;
 	}
 	obs_encoder_set_video(venc_, obs_get_video());
@@ -942,11 +1084,11 @@ bool Controller::ensureEncoders()
 
 	if (cfg_.output_scale != "canvas") {
 		obs_video_info ovi;
-		int th = cfg_.output_scale.toInt();
-		if (obs_get_video_info(&ovi) && th > 0 && (int)ovi.output_height > th) {
-			int w = (int)std::lround((double)ovi.output_width * th / ovi.output_height);
-			w &= ~1;
-			th &= ~1;
+		int w = 0, th = 0;
+		bool scaled = false;
+		if (obs_get_video_info(&ovi))
+			recordedSize(ovi, cfg_.output_scale, &w, &th, &scaled);
+		if (scaled) {
 			obs_encoder_set_scaled_size(venc_, (uint32_t)w, (uint32_t)th);
 			obs_encoder_set_gpu_scale_type(venc_, OBS_SCALE_BICUBIC);
 			ar_log("output scaled %ux%u -> %dx%d", ovi.output_width, ovi.output_height, w, th);
@@ -1113,15 +1255,15 @@ void Controller::startRecording()
 	bool mp4 = outputRegistered("mp4_output");
 	if (!mp4)
 		ar_warn("mp4_output not registered, falling back to ffmpeg_muxer (.mkv)");
-	QString dir = targetDir(name);
-	slots_[S_REC].path = uniquePath(
-		dir, name + " " + QDateTime::currentDateTime().toString("yyyy.MM.dd - HH.mm.ss") + " (recording)",
-		mp4 ? "mp4" : "mkv");
+	// the length is not known yet; {len} is filled in by a rename once the recording stops
+	// Snapshot the naming now: the final rename at stop must not follow settings changed meanwhile.
+	slots_[S_REC].names = patterns();
+	slots_[S_REC].nameCtx = nameContext("Recording", name, QDateTime::currentDateTime(), -1);
+	slots_[S_REC].path = libraryPath(slots_[S_REC].names, slots_[S_REC].nameCtx, mp4 ? "mp4" : "mkv", true);
 	if (!ensureEncoders()) {
 		fail("Recording failed to start", "Could not create encoders");
 		return;
 	}
-	slots_[S_REC].name = name;
 	createAndStart(S_REC, "manual: " + slots_[S_REC].path);
 	notifyStatus();
 }
@@ -1156,9 +1298,28 @@ void Controller::onOutputStopped(int i, int gen, int code, const QString &err)
 			ar_warn("recording stopped with error");
 			fail("Recording error", err);
 		} else {
-			last_rec_ = slots_[S_REC].path;
-			ar_log("recording saved: %s (%ds)", U8(last_rec_), started ? (int)(time(nullptr) - started) : 0);
-			showSavedInStatusBar("Recording", last_rec_);
+			const OutSlot &r = slots_[S_REC];
+			const QString path = r.path;
+			const int len = started ? (int)(time(nullptr) - started) : -1;
+			last_rec_ = path;
+			// {len} is only known now: rename using the patterns the recording started with
+			QString target = path;
+			if (Naming::usesToken(r.names.folder, "len") || Naming::usesToken(r.names.file, "len")) {
+				Naming::NameContext ctx = r.nameCtx;
+				ctx.lenSec = len;
+				target = libraryTarget(r.names, path, ctx);
+			}
+			auto finish = [this, len](const QString &final) {
+				if (shut_)
+					return;
+				last_rec_ = final;
+				ar_log("recording saved: %s (%ds)", U8(final), qMax(0, len));
+				showSavedInStatusBar("Recording", final);
+			};
+			if (target == path)
+				finish(path);
+			else
+				moveAsync(path, target, finish);
 		}
 	} else if (code != 0 && prev != State::Stopping) {
 		ar_warn("replay output stopped with error");
@@ -1272,10 +1433,20 @@ void Controller::onScreenshotTaken()
 		return;
 	}
 	QString name = currentGameName();
-	QString final = moveToLibrary(path, name, QString(), true);
-	Sound::play(cfg_.notify_sound, cfg_.notify_volume, true);
-	ar_log("screenshot saved: %s", U8(final));
-	showSavedInStatusBar("Screenshot", final);
+	// The target is worked out here; the move itself can copy across drives, so it runs off the UI thread.
+	QString target = libraryTarget(patterns(), path, nameContext("Screenshot", name, QDateTime::currentDateTime(), -1));
+	const QString sound = cfg_.notify_sound;
+	const int volume = cfg_.notify_volume;
+	auto finish = [sound, volume](const QString &final) {
+		Sound::play(sound, volume, true);
+		ar_log("screenshot saved: %s", U8(final));
+		showSavedInStatusBar("Screenshot", final);
+	};
+	if (target == path) {
+		finish(path);
+		return;
+	}
+	moveAsync(path, target, finish);
 }
 
 // Same wording and duration as OBS's own "Recording saved to '...'" status bar message.
@@ -1303,31 +1474,16 @@ QString Controller::clipName(int seconds) const
 	return "Desktop";
 }
 
-// Moves/renames a freshly written file into the library. Returns the final path.
-QString Controller::moveToLibrary(const QString &path, const QString &name, const QString &suffix, bool always)
+// The library path a freshly written file belongs at (folders created, free name picked), or the file itself
+// when it is already there.
+QString Controller::libraryTarget(const Naming::Patterns &p, const QString &path, const Naming::NameContext &ctx) const
 {
-	if (!always && !cfg_.rename_clips && !cfg_.per_game_folders) {
-		ar_log("saved: %s", U8(path));
+	QString ext = QFileInfo(path).suffix();
+	if (ext.isEmpty())
+		ext = "mp4";
+	if (libraryPath(p, ctx, ext, false).compare(path, Qt::CaseInsensitive) == 0)
 		return path;
-	}
-	QFileInfo fi(path);
-	QString ext = fi.suffix().isEmpty() ? QString("mp4") : fi.suffix();
-	QString dir = targetDir(name);
-	QString base = (always || cfg_.rename_clips)
-			       ? name + " " + QDateTime::currentDateTime().toString("yyyy.MM.dd - HH.mm.ss") + suffix
-			       : fi.completeBaseName();
-	QString plain = QDir::toNativeSeparators(dir + "/" + base + "." + ext);
-	if (plain.compare(path, Qt::CaseInsensitive) == 0) {
-		ar_log("saved: %s", U8(path));
-		return path;
-	}
-	QString target = uniquePath(dir, base, ext);
-	if (MoveFileExW((LPCWSTR)path.utf16(), (LPCWSTR)target.utf16(), MOVEFILE_COPY_ALLOWED)) {
-		ar_log("saved and renamed: %s", U8(target));
-		return target;
-	}
-	ar_warn("rename failed (error %lu), file left at %s", GetLastError(), U8(path));
-	return path;
+	return libraryPath(p, ctx, ext, true);
 }
 
 void Controller::onReplaySaved(int slot, const QString &rawPath)
@@ -1343,16 +1499,28 @@ void Controller::onReplaySaved(int slot, const QString &rawPath)
 	Sound::play(cfg_.notify_sound, cfg_.notify_volume, true);
 	int secs = slot == S_MAIN ? cfg_.replay_seconds : cfg_.quick_seconds;
 	QString name = clipName(secs);
-	last_clip_ = moveToLibrary(path, name, slot == S_QUICK ? " (clip)" : QString(), false);
 	int started = slots_[slot].started ? (int)(time(nullptr) - slots_[slot].started) : secs;
 	int len = qMax(0, qMin(secs, started));
-	// "Saved the last 20 s" / "5 min" / "4 min 32 s" (same wording as the settings page)
-	QString lens = len < 60 ? QString("%1 s").arg(len)
-		       : len % 60 == 0 ? QString("%1 min").arg(len / 60)
-				       : QString("%1 min %2 s").arg(len / 60).arg(len % 60);
-	Overlay::notify(Overlay::Kind::Clip, "Saved the last " + lens);
-	showSavedInStatusBar(slot == S_QUICK ? "Quick clip" : "Replay", last_clip_);
-	notifyStatus();
+	const QString target = libraryTarget(patterns(), path,
+					     nameContext(slot == S_QUICK ? "Clip" : "Replay", name, QDateTime::currentDateTime(), len));
+	// The move can copy across drives, so it runs off the UI thread; the toast and last_clip_ follow it.
+	auto finish = [this, slot, len](const QString &final) {
+		if (shut_)
+			return;
+		last_clip_ = final;
+		ar_log("saved: %s", U8(final));
+		// "Saved the last 20 s" / "5 min" / "4 min 32 s" (same wording as the settings page)
+		QString lens = len < 60 ? QString("%1 s").arg(len)
+			       : len % 60 == 0 ? QString("%1 min").arg(len / 60)
+					       : QString("%1 min %2 s").arg(len / 60).arg(len % 60);
+		Overlay::notify(Overlay::Kind::Clip, "Saved the last " + lens);
+		showSavedInStatusBar(slot == S_QUICK ? "Quick clip" : "Replay", final);
+		notifyStatus();
+	};
+	if (target == path)
+		finish(path);
+	else
+		moveAsync(path, target, finish);
 }
 
 // ------------------------------------------------------------------ audio routing / game capture
@@ -1559,8 +1727,15 @@ void Controller::applySystemSettings()
 		cls = ABOVE_NORMAL_PRIORITY_CLASS;
 	else if (cfg_.process_priority == "high")
 		cls = HIGH_PRIORITY_CLASS;
-	if (!SetPriorityClass(GetCurrentProcess(), cls))
-		ar_warn("SetPriorityClass failed (%lu)", GetLastError());
+	// Only touch the priority when it differs from what the plugin last set, and never for "normal" before the
+	// plugin changed anything, so OBS's own Advanced > Process Priority stays in charge.
+	const bool untouched = prio_applied_ == 0;
+	if (cls != prio_applied_ && !(untouched && cls == NORMAL_PRIORITY_CLASS)) {
+		if (SetPriorityClass(GetCurrentProcess(), cls))
+			prio_applied_ = cls;
+		else
+			ar_warn("SetPriorityClass failed (%lu)", GetLastError());
+	}
 	if (overlay_ready_) {
 		Overlay::setEnabled(cfg_.overlay_enabled);
 		Overlay::setCorner((Overlay::Corner)qBound(0, cfg_.overlay_corner, 3));
@@ -1933,6 +2108,8 @@ void Controller::applyConfig(const Config &c)
 {
 	Config old = cfg_;
 	cfg_ = c;
+	for (bool &v : hk_text_valid_) // the settings page may have changed hotkeys just before
+		v = false;
 	ar_log("settings changed: trigger=%s mode=%s encoder=%s rate=%s q=%d", U8(c.start_trigger), U8(c.capture_mode),
 	       U8(c.encoder), U8(c.rate_mode), c.quality);
 	persist();

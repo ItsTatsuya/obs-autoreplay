@@ -2,7 +2,6 @@
 #include "dock.hpp"
 #include "controller.hpp"
 #include <QPushButton>
-#include <QTimer>
 #include <QVBoxLayout>
 
 namespace {
@@ -20,7 +19,7 @@ QString durationText(int sec)
 
 QString withHotkey(const QString &text, int idx)
 {
-	QString k = Controller::comboText(Controller::get().hotkeyCombo(idx));
+	QString k = Controller::get().hotkeyText(idx);
 	return k.isEmpty() ? text : QString("%1 (%2)").arg(text, k);
 }
 
@@ -62,11 +61,6 @@ ReplayDock::ReplayDock(QWidget *parent) : QWidget(parent)
 	connect(record_, &QPushButton::clicked, this, [] { Controller::get().toggleRecording(); });
 	connect(shot_, &QPushButton::clicked, this, [] { Controller::get().takeScreenshot(); });
 
-	// picks up hotkey/config changes made elsewhere
-	timer_ = new QTimer(this);
-	timer_->setInterval(1000);
-	connect(timer_, &QTimer::timeout, this, &ReplayDock::refresh);
-	timer_->start();
 	refresh();
 }
 

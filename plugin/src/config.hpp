@@ -24,8 +24,6 @@ struct Config {
 	int stop_grace_sec = 15;
 	QString excluded;
 	QString output_dir;
-	bool rename_clips = true;
-	bool save_sound = true; // older configs; migrated to notify_sound
 	QString notify_sound = "chime"; // chime | pop | system | off
 	int notify_volume = 70;            // 0..100
 	int replay_seconds = 300;
@@ -53,7 +51,8 @@ struct Config {
 	QString nvenc_preset = "p5"; // p1..p7
 	QString output_scale = "canvas"; // canvas | 1080 | 1440 | 720
 	// folders
-	bool per_game_folders = false;
+	QString name_folder;                                          // naming pattern of the subfolder(s), "\" = next level
+	QString name_file = "{game} {YYYY}.{MM}.{DD} - {HH}.{mm}.{ss}"; // naming pattern of the file name
 	// system
 	QString process_priority = "above_normal"; // normal | above_normal | high
 	// notifications
@@ -64,7 +63,6 @@ struct Config {
 	static QString defaultOutputDir();
 	QStringList excludedList() const;
 	int trackCount() const { return qBound(1, (int)track_names.size(), 6); }
-	static QList<AudioInput> defaultAudioInputs();
 	// true when the shared encoders must be recreated for the change to take effect
 	bool encoderParamsDiffer(const Config &o) const;
 	// true when a running replay output must be recreated for the change to take effect (superset of the above)

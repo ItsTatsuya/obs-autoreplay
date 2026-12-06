@@ -2,11 +2,13 @@
 #include "controller.hpp"
 #include "overlay.hpp"
 #include "sound.hpp"
+#include "token_edit.hpp"
 #include <QAbstractButton>
 #include <QAbstractSpinBox>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEvent>
@@ -20,6 +22,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -47,6 +50,7 @@ namespace {
 const char *kGreen = "#3fb950";
 const char *kGrey = "#8b949e";
 const char *kAmber = "#d29922";
+const char *kExtNote = "Replays and clips are saved as .mp4. Recordings may be .mkv and screenshots .png.";
 const char *kRed = "#da3633";
 
 void openFolder(const QString &dir)
@@ -509,6 +513,9 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent)
 	setStyleSheet(R"(
 QListWidget#arExcluded { border: 1px solid palette(mid); border-radius: 4px; }
 QToolButton#arTrack { border: 1px solid palette(mid); border-radius: 3px; padding: 1px; min-width: 18px; }
+QPushButton#arPill { background: palette(button); color: palette(button-text); border: 1px solid palette(mid); border-radius: 10px; padding: 2px 10px; min-height: 16px; }
+QPushButton#arPill:hover { background: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }
+QLabel#arSaves { background: palette(base); border-radius: 3px; padding: 6px 8px; }
 QToolButton#arTrack:checked { background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); }
 )");
 
@@ -523,7 +530,7 @@ QToolButton#arTrack:checked { background: palette(highlight); color: palette(hig
 
 	timer_ = new QTimer(this);
 	timer_->setInterval(1000);
-	connect(timer_, &QTimer::timeout, this, [this] { refreshStatus(); });
+	connect(timer_, &QTimer::timeout, this, [this] { refreshStatus(true); });
 
 	reloadFromConfig();
 	applyMuted();
@@ -652,13 +659,260 @@ void SettingsPage::buildClips(QVBoxLayout *page)
 		}
 	});
 	connect(btnOpen, &QPushButton::clicked, this, [this] { openFolder(edtDir_->text()); });
-	chkRename_ = new QCheckBox("Rename clips after the game");
-	chkRename_->setToolTip("<Game> YYYY.MM.DD - HH.MM.SS");
-	chkPerGame_ = new QCheckBox("Per-game folders");
-	chkPerGame_->setToolTip("<output folder>\\<Game>\\");
+	connect(edtDir_, &QLineEdit::textChanged, this, [this] { updateNamingPreview(); });
 	addRow(f, "Output folder:", wDir);
-	addRow(f, chkRename_);
-	addRow(f, chkPerGame_);
+
+	// clip naming: a preset, plus two pattern fields built from text and token pills
+	cmbNaming_ = new QComboBox;
+	cmbNaming_->setProperty("noDirty", true); // dirty only when a preset actually changes the patterns
+	for (const Naming::Preset &p : Naming::presets())
+		cmbNaming_->addItem(p.title, p.id);
+	cmbNaming_->addItem("Custom", "custom");
+	edtFile_ = new TokenEdit;
+	edtFile_->setPlaceholderText("Replay");
+	lastTok_ = edtFile_;
+	auto *lblExt = new QLabel(".mp4");
+	lblExt->setProperty("muted", true);
+	lblExt->setToolTip(kExtNote); // replays and clips are always .mp4
+	auto *wFile = new QWidget;
+	auto *hf = new QHBoxLayout(wFile);
+	hf->setContentsMargins(0, 0, 0, 0);
+	hf->addWidget(edtFile_, 1);
+	hf->addWidget(lblExt);
+	addRow(f, "Naming:", cmbNaming_);
+	// up to four subfolder levels, one row each; only as many as needed are shown
+	for (int i = 0; i < SUB_MAX; i++) {
+		edtSub_[i] = new TokenEdit;
+		edtSub_[i]->setPlaceholderText(i == 0 ? "None, save straight into the output folder" : "Empty folders are skipped");
+		subRow_[i] = new QWidget;
+		auto *hs = new QHBoxLayout(subRow_[i]);
+		hs->setContentsMargins(0, 0, 0, 0);
+		hs->setSpacing(4);
+		hs->addWidget(edtSub_[i], 1);
+		if (i > 0) {
+			auto *rm = new QToolButton;
+			rm->setText(QString::fromUtf8("✕"));
+			rm->setAutoRaise(true);
+			rm->setToolTip("Remove this subfolder");
+			rm->setFocusPolicy(Qt::NoFocus);
+			hs->addWidget(rm);
+			connect(rm, &QToolButton::clicked, this, [this, i] { removeSubfolder(i); });
+		}
+		addRow(f, i == 0 ? QString("Subfolder") : QString("Subfolder %1").arg(i + 1), subRow_[i]);
+	}
+	auto *btnAddSub = new QPushButton("Add subfolder");
+	btnAddSub->setObjectName("arPill");
+	btnAddSub->setFocusPolicy(Qt::NoFocus);
+	btnAddSub->setCursor(Qt::PointingHandCursor);
+	wAddSub_ = new QWidget;
+	{
+		auto *ha = new QHBoxLayout(wAddSub_);
+		ha->setContentsMargins(0, 0, 0, 0);
+		ha->addWidget(btnAddSub);
+		ha->addStretch(1);
+	}
+	connect(btnAddSub, &QPushButton::clicked, this, [this] {
+		if (subCount_ >= SUB_MAX)
+			return;
+		setSubCount(subCount_ + 1);
+		edtSub_[subCount_ - 1]->setFocus();
+	});
+	addRow(f, wAddSub_);
+	addRow(f, "File name:", wFile);
+	QLabel *hint = mutedLabel("Type normal text between values. Click a value to change it, or hover it and press "
+				  "× to remove it.", true);
+	QFont hf2 = hint->font();
+	if (hf2.pointSizeF() > 0)
+		hf2.setPointSizeF(hf2.pointSizeF() * 0.92);
+	hint->setFont(hf2);
+	// one line: a word-wrapped label in a form layout gets sized for a narrow width and leaves gaps around it
+	hint->setWordWrap(false);
+	hint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	addRow(f, hint);
+
+	auto *wIns = new QWidget;
+	auto *flow = new FlowLayout(wIns);
+	for (const QString &k : Naming::mainTokens()) {
+		auto *b = new TokenButton(k, Naming::tokenTitle(k));
+		connect(b, &QPushButton::clicked, this, [this, k] { insertNamingToken(k); });
+		flow->addWidget(b);
+	}
+	auto *btnMore = new QPushButton(QString::fromUtf8("More \u25BE"));
+	btnMore->setObjectName("arPill");
+	btnMore->setFocusPolicy(Qt::NoFocus);
+	connect(btnMore, &QPushButton::clicked, this, [this, btnMore] {
+		QMenu m(this);
+		Naming::NameContext ctx = namingContext();
+		for (const QString &k : Naming::moreTokens()) {
+			QString ex = Naming::tokenValue(k, QString(), ctx);
+			QAction *a = m.addAction(ex.isEmpty() ? Naming::tokenTitle(k) : Naming::tokenTitle(k) + "\t" + ex);
+			connect(a, &QAction::triggered, this, [this, k] { insertNamingToken(k); });
+		}
+		m.exec(btnMore->mapToGlobal(QPoint(0, btnMore->height())));
+	});
+	flow->addWidget(btnMore);
+	addRow(f, "Insert:", wIns);
+
+	lblSaves_ = new QLabel;
+	lblSaves_->setObjectName("arSaves");
+	lblSaves_->setTextFormat(Qt::RichText);
+	lblSaves_->setWordWrap(true);
+	lblSaves_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	lblSaves_->setToolTip(kExtNote);
+	addRow(f, "Saves as:", lblSaves_);
+	lblNameWarn_ = new QLabel;
+	lblNameWarn_->setWordWrap(true);
+	lblNameWarn_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	lblNameWarn_->setStyleSheet(QString("color: %1;").arg(kAmber));
+	addRow(f, lblNameWarn_);
+	showRow(lblNameWarn_, false);
+
+	setSubCount(1);
+	for (TokenEdit *e : {edtSub_[0], edtSub_[1], edtSub_[2], edtSub_[3], edtFile_}) {
+		connect(e, &TokenEdit::gotFocus, this, [this, e] { lastTok_ = e; });
+		connect(e, &TokenEdit::changed, this, [this] { onNamingEdited(); });
+	}
+	connect(cmbNaming_, &QComboBox::activated, this, [this](int) {
+		QString id = cmbNaming_->currentData().toString();
+		for (const Naming::Preset &p : Naming::presets())
+			if (id == p.id && (folderPattern() != QString::fromUtf8(p.folder) ||
+					   edtFile_->pattern() != QString::fromUtf8(p.file))) {
+				setFolderPattern(QString::fromUtf8(p.folder));
+				edtFile_->setPattern(QString::fromUtf8(p.file));
+				markDirty();
+			}
+		syncNamingCombo(); // "Custom" on patterns that match a preset snaps back to that preset
+		updateNamingPreview();
+	});
+	connect(spnSeconds_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this] { updateNamingPreview(); });
+}
+
+// The subfolder rows hold one folder level each; the stored pattern joins the non-empty ones with a backslash.
+QString SettingsPage::folderPattern() const
+{
+	QStringList parts;
+	for (int i = 0; i < subCount_; i++) {
+		QString p = edtSub_[i]->pattern();
+		if (!p.isEmpty())
+			parts << p;
+	}
+	return parts.join(QChar(0x5C));
+}
+
+void SettingsPage::setFolderPattern(const QString &pattern)
+{
+	QStringList lv = pattern.split(QChar(0x5C), Qt::SkipEmptyParts);
+	if (lv.size() > SUB_MAX) { // edge case: more levels than rows, fold the extras into the last row
+		QStringList rest = lv.mid(SUB_MAX - 1);
+		lv = lv.mid(0, SUB_MAX - 1);
+		lv << rest.join("-");
+	}
+	for (int i = 0; i < SUB_MAX; i++)
+		edtSub_[i]->setPattern(i < lv.size() ? lv[i] : QString());
+	setSubCount(qMax(1, (int)lv.size()));
+}
+
+void SettingsPage::setSubCount(int n)
+{
+	subCount_ = qBound(1, n, SUB_MAX);
+	for (int i = 0; i < SUB_MAX; i++) {
+		showRow(subRow_[i], i < subCount_);
+		if (i >= subCount_) {
+			edtSub_[i]->setPattern(QString());
+			if (lastTok_ == edtSub_[i])
+				lastTok_ = edtFile_;
+		}
+	}
+	showRow(wAddSub_, subCount_ < SUB_MAX);
+}
+
+void SettingsPage::removeSubfolder(int k)
+{
+	if (k < 1 || k >= subCount_)
+		return;
+	for (int i = k; i < subCount_ - 1; i++)
+		edtSub_[i]->setPattern(edtSub_[i + 1]->pattern());
+	if (lastTok_ == edtSub_[subCount_ - 1])
+		lastTok_ = edtSub_[qMin(k, subCount_ - 2)];
+	setSubCount(subCount_ - 1);
+	onNamingEdited();
+}
+
+Naming::NameContext SettingsPage::namingContext() const
+{
+	Naming::NameContext ctx = Controller::get().previewNameContext(cmbScale_ ? cmbScale_->currentData().toString() : QString());
+	ctx.lenSec = spnSeconds_->value();
+	ctx.when = exampleTime_; // fixed while the page is open, so the preview does not need a timer
+	return ctx;
+}
+
+void SettingsPage::insertNamingToken(const QString &key)
+{
+	(lastTok_ ? lastTok_ : edtFile_)->insertToken(key);
+}
+
+void SettingsPage::onNamingEdited()
+{
+	syncNamingCombo();
+	updateNamingPreview();
+	markDirty();
+}
+
+// Selects the preset that matches both patterns exactly, else "Custom".
+void SettingsPage::syncNamingCombo()
+{
+	QString fp = folderPattern(), np = edtFile_->pattern(), id = "custom";
+	for (const Naming::Preset &p : Naming::presets())
+		if (fp == QString::fromUtf8(p.folder) && np == QString::fromUtf8(p.file)) {
+			id = p.id;
+			break;
+		}
+	QSignalBlocker b(cmbNaming_);
+	selectCombo(cmbNaming_, id);
+}
+
+void SettingsPage::updateNamingPreview()
+{
+	if (!lblSaves_ || !spnSeconds_)
+		return;
+	const QString fp = folderPattern(), np = edtFile_->pattern();
+	Naming::Result r = Naming::expand(fp, np, namingContext());
+
+	QString root = QDir::toNativeSeparators(edtDir_->text().trimmed().isEmpty() ? Config::defaultOutputDir()
+										      : edtDir_->text().trimmed());
+	if (!root.endsWith('\\'))
+		root += '\\';
+	const QChar zw(0x200B); // lets a long path wrap after a backslash
+	bool dark = palette().color(QPalette::Window).lightness() < 128;
+	QColor a = palette().color(QPalette::WindowText), b = palette().color(QPalette::Window);
+	QColor dim((a.red() * 6 + b.red() * 4) / 10, (a.green() * 6 + b.green() * 4) / 10, (a.blue() * 6 + b.blue() * 4) / 10);
+	auto span = [](const QString &color, const QString &t) {
+		return QString("<span style=\"color:%1\">%2</span>").arg(color, t.toHtmlEscaped());
+	};
+	QString html = "<span style=\"font-family:Consolas,'Cascadia Mono',monospace\">" + span(dim.name(), root + zw);
+	for (const QString &d : r.folders)
+		html += span(dark ? "#e6c068" : "#9a6a00", d + '\\' + zw);
+	html += span(dark ? "#9cdfff" : "#0a6aa1", r.file + ".mp4") + "</span>";
+	if (lblSaves_->text() != html)
+		lblSaves_->setText(html);
+
+	auto badLiterals = [](const QString &pat) {
+		for (const Naming::Part &p : Naming::parse(pat))
+			if (!p.token && Naming::hasInvalidChars(p.text, true))
+				return true;
+		return false;
+	};
+	QStringList w;
+	if (badLiterals(fp) || badLiterals(np))
+		w << "These characters can't be used in Windows names and will become _ :  < > : \" / | ? *";
+	if (!Naming::usesToken(np, "ss"))
+		w << "Without Second, clips saved in the same minute get (2), (3)... added to the end.";
+	for (QString &t : w)
+		t = QString::fromUtf8("\u26A0 ") + t;
+	QString txt = w.join('\n');
+	if (lblNameWarn_->text() != txt)
+		lblNameWarn_->setText(txt);
+	showRow(lblNameWarn_, !w.isEmpty());
 }
 
 void SettingsPage::buildVideo(QVBoxLayout *page, QVBoxLayout *adv)
@@ -727,6 +981,7 @@ void SettingsPage::buildVideo(QVBoxLayout *page, QVBoxLayout *adv)
 	addRow(f, "NVENC preset:", cmbNvPreset_);
 	addRow(fa, "Encoder:", cmbEncoder_);
 	addRow(fa, "Output resolution:", cmbScale_);
+	connect(cmbScale_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] { updateNamingPreview(); });
 	addRow(fa, "Canvas:", wCanvas);
 	addRow(fa, "Max memory:", spnMb_);
 
@@ -942,6 +1197,8 @@ void SettingsPage::buildAdvanced(QVBoxLayout *page)
 	cmbPriority_->addItem("Normal", "normal");
 	cmbPriority_->addItem("Above normal", "above_normal");
 	cmbPriority_->addItem("High", "high");
+	cmbPriority_->setItemData(2, "High can take CPU time away from your game.", Qt::ToolTipRole);
+	cmbPriority_->setToolTip("High can take CPU time away from your game.");
 	chkSwitch_ = new QCheckBox("Switch to the AutoReplay scene on startup");
 
 	auto *wEx = new QWidget;
@@ -1018,11 +1275,46 @@ void SettingsPage::hookDirty(QWidget *root)
 	}
 }
 
+// Edits only queue a check: the page is dirty exactly when it differs from what was loaded, so changing
+// something back (or a widget signal that changes nothing) leaves it clean.
 void SettingsPage::markDirty()
 {
-	if (loading_)
+	if (loading_ || recheck_)
 		return;
-	setDirty(true);
+	recheck_ = true;
+	QTimer::singleShot(0, this, [this] { recheckDirty(); });
+}
+
+void SettingsPage::recheckDirty()
+{
+	if (!recheck_)
+		return;
+	recheck_ = false;
+	if (!loading_)
+		setDirty(differsFromLoaded());
+}
+
+bool SettingsPage::dirty()
+{
+	recheckDirty(); // an edit made a moment ago still counts
+	return dirty_;
+}
+
+QString SettingsPage::configSnapshot(const Config &c)
+{
+	obs_data_t *d = obs_data_create();
+	storeConfig(c, d);
+	QString s = QString::fromUtf8(obs_data_get_json(d));
+	obs_data_release(d);
+	return s;
+}
+
+bool SettingsPage::differsFromLoaded() const
+{
+	for (int i = 0; i < HK; i++) // hotkeys live outside Config
+		if (hkEdit_[i]->combo() != hkLoaded_[i])
+			return true;
+	return configSnapshot(collect()) != baseline_;
 }
 
 void SettingsPage::setDirty(bool d)
@@ -1035,7 +1327,8 @@ void SettingsPage::setDirty(bool d)
 
 void SettingsPage::discard()
 {
-	dirty_ = false;
+	recheck_ = false;
+	reloadFromConfig(); // back to the applied settings, so nothing is left to ask about
 }
 
 void SettingsPage::applyMuted()
@@ -1043,10 +1336,13 @@ void SettingsPage::applyMuted()
 	QColor a = palette().color(QPalette::WindowText);
 	QColor b = palette().color(QPalette::Window);
 	QColor m((a.red() * 6 + b.red() * 4) / 10, (a.green() * 6 + b.green() * 4) / 10, (a.blue() * 6 + b.blue() * 4) / 10);
+	if (m.name() == mutedColor_)
+		return;
+	mutedColor_ = m.name();
+	const QString css = QString("color: %1;").arg(mutedColor_);
 	for (QLabel *l : findChildren<QLabel *>())
-		if (l->property("muted").toBool()) {
-			l->setStyleSheet(QString("color: %1;").arg(m.name()));
-		}
+		if (l->property("muted").toBool())
+			l->setStyleSheet(css);
 }
 
 void SettingsPage::changeEvent(QEvent *e)
@@ -1129,6 +1425,7 @@ void SettingsPage::reloadFromConfig()
 {
 	loading_ = true;
 	customForced_ = false;
+	exampleTime_ = QDateTime::currentDateTime();
 	Controller &c = Controller::get();
 	const Config &cfg = c.config();
 	selectCombo(cmbScenes_, cfg.scene_mode);
@@ -1139,7 +1436,9 @@ void SettingsPage::reloadFromConfig()
 	chkSwitch_->setChecked(cfg.switch_scene);
 
 	cmbMonitor_->clear();
-	for (auto &m : c.monitorChoices())
+	if (monitorChoices_.isEmpty()) // enumerated once per page (the page is rebuilt each time OBS Settings opens)
+		monitorChoices_ = c.monitorChoices();
+	for (auto &m : monitorChoices_)
 		cmbMonitor_->addItem(m.second, m.first);
 	selectCombo(cmbMonitor_, cfg.monitor_id.isEmpty() ? c.currentMonitorId() : cfg.monitor_id);
 	multiMonitor_ = cmbMonitor_->count() > 1;
@@ -1151,11 +1450,13 @@ void SettingsPage::reloadFromConfig()
 	showRow(lblHkNote_, false);
 
 	edtDir_->setText(cfg.output_dir);
-	chkRename_->setChecked(cfg.rename_clips);
 	selectCombo(cmbSound_, cfg.notify_sound);
 	sldVolume_->setValue(cfg.notify_volume);
 	lblVolume_->setText(QString("%1%").arg(cfg.notify_volume));
-	chkPerGame_->setChecked(cfg.per_game_folders);
+	setFolderPattern(cfg.name_folder);
+	edtFile_->setPattern(cfg.name_file);
+	syncNamingCombo();
+	updateNamingPreview();
 
 	selectCombo(cmbEncoder_, cfg.encoder);
 	selectCombo(cmbRate_, cfg.rate_mode);
@@ -1172,7 +1473,6 @@ void SettingsPage::reloadFromConfig()
 	syncPresetCombo();
 	chkQuick_->setChecked(cfg.quick_enabled);
 	spnQuick_->setValue(cfg.quick_seconds);
-	choiceCache_.clear();
 	spnTracks_->setValue(cfg.trackCount());
 	for (int i = 0; i < 6; i++)
 		edtTrack_[i]->setText(i < cfg.track_names.size() ? cfg.track_names[i] : QString());
@@ -1198,9 +1498,11 @@ void SettingsPage::reloadFromConfig()
 
 	lstExcluded_->clear();
 	lstExcluded_->addItems(cfg.excludedList());
-	loading_ = false;
-	setDirty(false);
 	updateVisibility();
+	loading_ = false;
+	recheck_ = false;
+	baseline_ = configSnapshot(collect()); // collect() normalises a few values, so compare against it, not the config
+	setDirty(false);
 	refreshStatus();
 }
 
@@ -1216,10 +1518,8 @@ Config SettingsPage::collect() const
 	if (cmbMonitor_->count() > 0)
 		c.monitor_id = cmbMonitor_->currentData().toString();
 	c.output_dir = edtDir_->text().trimmed().isEmpty() ? Config::defaultOutputDir() : edtDir_->text().trimmed();
-	c.rename_clips = chkRename_->isChecked();
 	c.notify_sound = cmbSound_->currentData().toString();
 	c.notify_volume = sldVolume_->value();
-	c.save_sound = c.notify_sound != "off";
 	if (cmbEncoder_->count() > 0)
 		c.encoder = cmbEncoder_->currentData().toString();
 	c.quality = sldQuality_->value();
@@ -1228,7 +1528,8 @@ Config SettingsPage::collect() const
 	c.max_mbps = qMax(spnMax_->value(), spnTarget_->value());
 	c.nvenc_preset = cmbNvPreset_->currentData().toString();
 	c.output_scale = cmbScale_->currentData().toString();
-	c.per_game_folders = chkPerGame_->isChecked();
+	c.name_folder = folderPattern();
+	c.name_file = edtFile_->pattern();
 	c.quick_enabled = chkQuick_->isChecked();
 	c.quick_seconds = spnQuick_->value();
 	c.track_names.clear();
@@ -1262,7 +1563,7 @@ void SettingsPage::applyNow()
 
 // ------------------------------------------------------------------ status
 
-void SettingsPage::refreshStatus()
+void SettingsPage::refreshStatus(bool fromTick)
 {
 	Controller &c = Controller::get();
 	QString txt, col;
@@ -1319,23 +1620,29 @@ void SettingsPage::refreshStatus()
 	if (!clip.isEmpty())
 		lblClip_->setText(QString("Last clip: <a href=\"clip\">%1</a>").arg(QFileInfo(clip).fileName().toHtmlEscaped()));
 	lblClip_->setToolTip(clip);
-	statusBox_->setToolTip("Encoder: " + c.encoderName());
+	const QString encTip = "Encoder: " + c.encoderName();
+	if (statusBox_->toolTip() != encTip)
+		statusBox_->setToolTip(encTip);
 
 	QString pend = c.pendingNotice();
-	QString scn = c.sceneNotice();
-	if (!scn.isEmpty())
-		pend = pend.isEmpty() ? scn : pend + QChar('\n') + scn;
-	lblPending_->setText(pend);
+	for (const QString &n : {c.sceneNotice(), c.encoderNotice()})
+		if (!n.isEmpty())
+			pend = pend.isEmpty() ? n : pend + QChar('\n') + n;
+	if (lblPending_->text() != pend)
+		lblPending_->setText(pend);
 	lblPending_->setVisible(!pend.isEmpty());
 
+	if (!fromTick) // the game name may have changed; the 1 s tick cannot change anything the preview shows
+		updateNamingPreview();
 	lblPerf_->setText(c.perfLines().join(QString::fromUtf8("   ·   ")));
 }
 
 void SettingsPage::showEvent(QShowEvent *e)
 {
 	QWidget::showEvent(e);
+	exampleTime_ = QDateTime::currentDateTime();
 	applyMuted();
-	refreshStatus();
+	refreshStatus(); // also refreshes the naming preview
 	timer_->start();
 }
 
@@ -1451,6 +1758,8 @@ void SettingsPage::addInputRow(const AudioInput &a)
 	k.dev = new QComboBox(host);
 	k.dash = mutedLabel(QString::fromUtf8("—"), false);
 	k.dash->setParent(host);
+	if (!mutedColor_.isEmpty()) // created after applyMuted() ran
+		k.dash->setStyleSheet(QString("color: %1;").arg(mutedColor_));
 	tame(k.src);
 	tame(k.dev);
 	setupDeviceCombo(k, k.src->currentData().toString(), a.device);

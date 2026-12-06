@@ -4,7 +4,6 @@
 #include <util/platform.h>
 #include <util/dstr.h>
 #include <functional>
-#include <string>
 #include <atomic>
 #include <QString>
 
