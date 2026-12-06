@@ -2,6 +2,7 @@
 #include "settings_page.hpp"
 #include "sound.hpp"
 #include "overlay.hpp"
+#include "dock.hpp"
 #include <cmath>
 #include <QDateTime>
 #include <QDir>
@@ -16,9 +17,13 @@
 #include <QStackedWidget>
 #include <QTimer>
 #include <QFileInfo>
+#include <QMainWindow>
+#include <QStatusBar>
 #include <util/config-file.h>
 #include <util/windows/window-helpers.h>
 #include <windows.h>
+
+static void showSavedInStatusBar(const char *what, const QString &path);
 
 struct SigCtx {
 	int gen;
@@ -333,6 +338,11 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 		applySystemSettings();
 		registerHotkeys();
 		setup();
+		if (!dock_registered_) {
+			dock_ = new ReplayDock();
+			obs_frontend_add_dock_by_id("obs-autoreplay-dock", obs_module_text("AutoReplay.Dock"), dock_);
+			dock_registered_ = true;
+		}
 		if (!injector_)
 			injector_ = new SettingsInjector;
 		qApp->installEventFilter(injector_);
@@ -362,6 +372,11 @@ void Controller::shutdown()
 		return;
 	shut_ = true;
 	g_shutdown = true;
+	if (dock_registered_) {
+		obs_frontend_remove_dock("obs-autoreplay-dock");
+		dock_registered_ = false;
+		dock_ = nullptr;
+	}
 	ar_log("shutdown");
 	grace_timer_.stop();
 	for (int i = 0; i < S_COUNT; i++)
@@ -1104,6 +1119,7 @@ void Controller::onOutputStopped(int i, int gen, int code, const QString &err)
 		} else {
 			last_rec_ = slots_[S_REC].path;
 			ar_log("recording saved: %s (%ds)", U8(last_rec_), started ? (int)(time(nullptr) - started) : 0);
+			showSavedInStatusBar("Recording", last_rec_);
 		}
 	} else if (code != 0 && prev != State::Stopping) {
 		ar_warn("replay output stopped with error");
@@ -1220,6 +1236,23 @@ void Controller::onScreenshotTaken()
 	QString final = moveToLibrary(path, name, QString(), true);
 	Sound::play(cfg_.notify_sound, cfg_.notify_volume, true);
 	ar_log("screenshot saved: %s", U8(final));
+	showSavedInStatusBar("Screenshot", final);
+}
+
+// Same wording and duration as OBS's own "Recording saved to '...'" status bar message.
+static void showSavedInStatusBar(const char *what, const QString &path)
+{
+	if (path.isEmpty())
+		return;
+	auto *mw = qobject_cast<QMainWindow *>(static_cast<QWidget *>(obs_frontend_get_main_window()));
+	QStatusBar *sb = mw ? mw->statusBar() : nullptr;
+	if (!sb)
+		return;
+	// OBSBasicStatusBar hides QStatusBar::showMessage with its own (non-virtual) slot that writes to its
+	// message label, so call it through the meta-object; fall back to the plain QStatusBar one.
+	QString msg = QString("%1 saved to '%2'").arg(what, QDir::fromNativeSeparators(path));
+	if (!QMetaObject::invokeMethod(sb, "showMessage", Q_ARG(QString, msg), Q_ARG(int, 10000)))
+		sb->showMessage(msg, 10000);
 }
 
 QString Controller::clipName(int seconds) const
@@ -1279,6 +1312,7 @@ void Controller::onReplaySaved(int slot, const QString &rawPath)
 		       : len % 60 == 0 ? QString("%1 min").arg(len / 60)
 				       : QString("%1 min %2 s").arg(len / 60).arg(len % 60);
 	Overlay::notify(Overlay::Kind::Clip, "Saved the last " + lens);
+	showSavedInStatusBar(slot == S_QUICK ? "Quick clip" : "Replay", last_clip_);
 	notifyStatus();
 }
 
@@ -1890,4 +1924,6 @@ void Controller::notifyStatus()
 {
 	if (page_ && page_->isVisible())
 		page_->refreshStatus();
+	if (dock_)
+		dock_->refresh();
 }
