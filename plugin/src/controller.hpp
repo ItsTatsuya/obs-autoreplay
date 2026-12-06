@@ -10,6 +10,7 @@
 #include <ctime>
 
 class SettingsPage;
+class ReplayDock;
 
 // One key combination of a hotkey binding (key is an OBS key name such as "OBS_KEY_SEMICOLON").
 struct HotkeyCombo {
@@ -195,6 +196,8 @@ private:
 	bool hotkeys_registered_ = false;
 	bool hk_suspended_ = false;
 	QPointer<SettingsPage> page_;
+	QPointer<ReplayDock> dock_;
+	bool dock_registered_ = false;
 	QObject *injector_ = nullptr;
 	bool open_page_ = false;
 };

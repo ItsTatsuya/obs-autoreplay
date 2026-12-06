@@ -18,6 +18,7 @@ Start OBS, play, and press a hotkey when something happens: the last few minutes
 - **Recording and screenshots.** Recordings are crash-safe (hybrid MP4). Screenshots are named and filed like clips.
 - **Audio tracks.** Up to 6 named tracks; the names show up as track titles in the saved files. Any number of inputs can each go to any set of tracks: OBS desktop audio, OBS microphone, game audio (captured from the game process), any output or input device, or a single app such as Spotify or Discord.
 - **A quiet notification.** A small "clip saved" pop-up with an optional sound. The pop-up is hidden from screen capture, so it never shows up in your clips or stream.
+- **AutoReplay dock.** Buttons to start or stop the instant replay, save a replay or quick clip, start or stop a recording, and take a screenshot. Saves are confirmed in OBS's status bar, like OBS's own recordings.
 - **Settings inside OBS.** An **AutoReplay** page in OBS's own Settings window, including hotkey boxes that can record combinations other programs already use.
 
 <p align="center">
@@ -55,6 +56,8 @@ C:\ProgramData\obs-studio\plugins\obs-autoreplay\data\locale\en-US.ini
 On first start the plugin creates a scene named **AutoReplay** with two sources, *AR Game* (game capture of any fullscreen application) and *AR Desktop* (display capture). It switches OBS to that scene and starts the instant replay. The status line at the top of the settings page shows what is being captured.
 
 Press **Alt+F10** to save the last 5 minutes. A pop-up and a chime confirm the save, and the clip lands in `Videos\AutoReplay` (change the folder in the settings).
+
+To control it with the mouse, turn on **Docks → AutoReplay** and place the dock wherever you like, for example next to **Controls**.
 
 Open the settings from **Tools → AutoReplay Settings…** or **File → Settings → AutoReplay**. Changes take effect with **Apply** or **OK**.
 
