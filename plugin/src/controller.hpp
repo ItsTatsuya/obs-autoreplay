@@ -28,6 +28,7 @@ public:
 	static Controller &get();
 
 	void init(); // module load: read config
+	void addDock(); // module load, so OBS restores the dock's saved layout
 	void onFrontendEvent(enum obs_frontend_event ev);
 	void shutdown(); // idempotent
 
@@ -50,6 +51,7 @@ public:
 	QString stateText() const;
 	QString recordingText() const;
 	QString pendingNotice() const;
+	QString sceneNotice() const; // own-scenes mode: warning when no Game Capture source is found
 	QStringList perfLines() const;
 	QString currentGameName() const;
 	QString encoderName() const;
@@ -133,8 +135,9 @@ private:
 	void applyVisibility(const QString &reason);
 	void applyTrigger(const QString &reason, bool settingsChanged);
 	void onGameStateChanged(const QString &reason);
-	void setHooked(bool on, const QString &exe, const QString &title, const QString &cls);
-	void queryHooked();
+	void onSourceHook(obs_source_t *src, bool on, const QString &exe, const QString &title, const QString &cls);
+	void updateHooked(const QString &reason);
+	void queryHooked(int idx, obs_source_t *src);
 	void scheduleGrace();
 	void cancelGrace(const QString &why);
 	void graceElapsed();
@@ -145,6 +148,12 @@ private:
 	void ensureMonitor();
 	void fitAll();
 	void teardownScene();
+	void watchGameSource(obs_source_t *src); // follow hooked/unhooked of a game_capture source
+	void unwatchGameSource(obs_source_t *src);
+	void unwatchAll();
+	void watchAllGameSources(); // own-scenes mode
+	static void sourceCreateCb(void *data, calldata_t *cd);
+	static void sourceGoneCb(void *data, calldata_t *cd); // source_remove / source_destroy
 
 	static void hookedCb(void *data, calldata_t *cd);
 	static void unhookedCb(void *data, calldata_t *cd);
@@ -185,8 +194,17 @@ private:
 	obs_source_t *desk_src_ = nullptr;
 	obs_sceneitem_t *desk_item_ = nullptr;
 	obs_sceneitem_t *game_item_ = nullptr;
-	signal_handler_t *game_sh_ = nullptr;
-	Hooked hooked_;
+	struct Watched {
+		obs_source_t *key = nullptr;       // identity only, never dereferenced
+		obs_weak_source_t *weak = nullptr; // weak, so a deleted source can still be destroyed
+		QString name;
+		Hooked h;
+		qint64 seq = 0; // hook order: the most recent hook wins
+	};
+	QList<Watched> watched_; // game_capture sources followed for game detection
+	qint64 hook_seq_ = 0;
+	bool global_sigs_ = false; // own-scenes mode: following source_create / source_remove
+	Hooked hooked_;          // the game that counts (most recently hooked of watched_)
 	QString last_game_;
 	time_t last_game_time_ = 0;
 	int last_vis_ = -1;

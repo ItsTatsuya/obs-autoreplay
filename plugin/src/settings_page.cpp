@@ -573,6 +573,16 @@ void SettingsPage::buildStatus(QVBoxLayout *page)
 void SettingsPage::buildInstantReplay(QVBoxLayout *page)
 {
 	QFormLayout *f = addForm(addGroup(page, "Instant Replay"));
+	cmbScenes_ = new QComboBox;
+	cmbScenes_->addItem("AutoReplay scene (set up automatically)", "plugin");
+	cmbScenes_->addItem("My own scenes", "own");
+	cmbScenes_->setItemData(0, "A scene with a game capture and a display capture that switch automatically",
+				Qt::ToolTipRole);
+	cmbScenes_->setItemData(1, "Record whatever OBS shows, with your own scenes and sources", Qt::ToolTipRole);
+	lblScenesHint_ = mutedLabel("AutoReplay records whatever OBS is showing and leaves your scenes, sources and "
+				    "audio tracks as they are. Games are detected through the Game Capture sources "
+				    "in your scenes, so a game is detected while a scene with its Game Capture is live.",
+				    true);
 	cmbTrigger_ = new QComboBox;
 	cmbTrigger_->addItem("When OBS starts", "obs_start");
 	cmbTrigger_->addItem("When a game launches", "game_launch");
@@ -589,6 +599,8 @@ void SettingsPage::buildInstantReplay(QVBoxLayout *page)
 	chkQuick_ = new QCheckBox("Enable quick clip");
 	chkQuick_->setToolTip("A shorter buffer, saved with its own hotkey");
 	spnQuick_ = new DurationSpinBox(5, 600, 5);
+	addRow(f, "Scenes:", cmbScenes_);
+	addRow(f, lblScenesHint_);
 	addRow(f, "Start instant replay:", cmbTrigger_);
 	addRow(f, "Capture mode:", cmbMode_);
 	addRow(f, "Desktop monitor:", cmbMonitor_);
@@ -613,6 +625,7 @@ void SettingsPage::buildInstantReplay(QVBoxLayout *page)
 	addRow(f, inlineRow(chkQuick_, lblQuickLen_, spnQuick_));
 
 	connect(chkStopExit_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
+	connect(cmbScenes_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
 	connect(cmbMode_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
 	connect(cmbTrigger_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
 	connect(chkQuick_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
@@ -771,6 +784,12 @@ void SettingsPage::buildInputs(QVBoxLayout *page)
 	QGroupBox *g = addGroup(page, "Audio Inputs");
 	auto *v = static_cast<QVBoxLayout *>(g->layout());
 	v->addWidget(mutedLabel("Choose which tracks each input is recorded on."));
+	lblInputsOwn_ = mutedLabel("With your own scenes, Desktop (OBS), Mic (OBS) and Game inputs are ignored: the "
+				   "audio sources in your scenes are recorded on the tracks set in OBS's Advanced "
+				   "Audio Properties. Device and application inputs still work.",
+				   true);
+	lblInputsOwn_->hide();
+	v->addWidget(lblInputsOwn_);
 	inputsGrid_ = new QGridLayout;
 	inputsGrid_->setHorizontalSpacing(8);
 	inputsGrid_->setVerticalSpacing(6);
@@ -1055,11 +1074,17 @@ void SettingsPage::updateVisibility()
 {
 	// "stop when the game exits" only applies when replay is started by a game (Game only implies that)
 	const QString trig = cmbTrigger_->currentData().toString();
-	const bool byGame = trig == "game_launch" || (trig != "manual" && cmbMode_->currentData().toString() == "game_only");
+	const bool own = cmbScenes_->currentData().toString() == "own";
+	const bool gameOnly = !own && cmbMode_->currentData().toString() == "game_only";
+	const bool byGame = trig == "game_launch" || (trig != "manual" && gameOnly);
+	showRow(lblScenesHint_, own);
+	showRow(cmbMode_, !own);
+	showRow(chkSwitch_, !own);
+	lblInputsOwn_->setVisible(own);
 	showRow(chkStopExit_->parentWidget(), byGame);
 	lblGraceAfter_->setVisible(chkStopExit_->isChecked());
 	spnGrace_->setVisible(chkStopExit_->isChecked());
-	showRow(cmbMonitor_, multiMonitor_ && cmbMode_->currentData().toString() != "game_only");
+	showRow(cmbMonitor_, multiMonitor_ && !own && !gameOnly);
 	lblQuickLen_->setVisible(chkQuick_->isChecked());
 	spnQuick_->setVisible(chkQuick_->isChecked());
 	showRow(cmbCorner_, chkOverlay_->isChecked());
@@ -1106,6 +1131,7 @@ void SettingsPage::reloadFromConfig()
 	customForced_ = false;
 	Controller &c = Controller::get();
 	const Config &cfg = c.config();
+	selectCombo(cmbScenes_, cfg.scene_mode);
 	selectCombo(cmbTrigger_, cfg.start_trigger);
 	selectCombo(cmbMode_, cfg.capture_mode);
 	chkStopExit_->setChecked(cfg.stop_on_game_exit);
@@ -1181,6 +1207,7 @@ void SettingsPage::reloadFromConfig()
 Config SettingsPage::collect() const
 {
 	Config c = Controller::get().config();
+	c.scene_mode = cmbScenes_->currentData().toString();
 	c.start_trigger = cmbTrigger_->currentData().toString();
 	c.capture_mode = cmbMode_->currentData().toString();
 	c.stop_on_game_exit = chkStopExit_->isChecked();
@@ -1295,6 +1322,9 @@ void SettingsPage::refreshStatus()
 	statusBox_->setToolTip("Encoder: " + c.encoderName());
 
 	QString pend = c.pendingNotice();
+	QString scn = c.sceneNotice();
+	if (!scn.isEmpty())
+		pend = pend.isEmpty() ? scn : pend + QChar('\n') + scn;
 	lblPending_->setText(pend);
 	lblPending_->setVisible(!pend.isEmpty());
 

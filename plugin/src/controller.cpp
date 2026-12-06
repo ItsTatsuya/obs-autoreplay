@@ -326,6 +326,21 @@ void Controller::init()
 	       U8(cfg_.encoder), U8(cfg_.output_dir));
 }
 
+// Called from obs_module_load: OBS restores the saved dock layout (visibility, position, floating) once,
+// near the end of its startup, and only for docks that exist by then. A dock added later (e.g. on
+// FINISHED_LOADING) comes up hidden on every start.
+void Controller::addDock()
+{
+	if (dock_registered_)
+		return;
+	dock_ = new ReplayDock();
+	dock_registered_ = obs_frontend_add_dock_by_id("obs-autoreplay-dock", obs_module_text("AutoReplay.Dock"), dock_);
+	if (!dock_registered_) {
+		ar_warn("could not add the AutoReplay dock");
+		delete dock_;
+	}
+}
+
 void Controller::onFrontendEvent(enum obs_frontend_event ev)
 {
 	if (shut_)
@@ -338,11 +353,6 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 		applySystemSettings();
 		registerHotkeys();
 		setup();
-		if (!dock_registered_) {
-			dock_ = new ReplayDock();
-			obs_frontend_add_dock_by_id("obs-autoreplay-dock", obs_module_text("AutoReplay.Dock"), dock_);
-			dock_registered_ = true;
-		}
 		if (!injector_)
 			injector_ = new SettingsInjector;
 		qApp->installEventFilter(injector_);
@@ -590,7 +600,7 @@ bool Controller::isExcluded(const QString &exe) const
 
 QString Controller::effectiveTrigger() const
 {
-	if (cfg_.capture_mode == "game_only" && cfg_.start_trigger != "manual")
+	if (!cfg_.ownScenes() && cfg_.capture_mode == "game_only" && cfg_.start_trigger != "manual")
 		return "game_launch";
 	return cfg_.start_trigger;
 }
@@ -679,31 +689,57 @@ void Controller::onGameStateChanged(const QString &reason)
 	notifyStatus();
 }
 
-void Controller::setHooked(bool on, const QString &exe, const QString &title, const QString &cls)
+void Controller::onSourceHook(obs_source_t *src, bool on, const QString &exe, const QString &title,
+			      const QString &cls)
 {
+	int i = 0;
+	while (i < watched_.size() && watched_[i].key != src)
+		i++;
+	if (shut_ || i == watched_.size())
+		return; // no longer followed
+	Watched &w = watched_[i];
+	w.h.on = on;
+	w.h.exe = exe;
+	w.h.title = title;
+	w.h.cls = cls;
+	if (on) {
+		w.seq = ++hook_seq_;
+		ar_log("game_capture \"%s\" HOOKED exe=%s title=\"%s\" class=%s excluded=%s", U8(w.name), U8(exe),
+		       U8(title), U8(cls), isExcluded(exe) ? "true" : "false");
+	} else {
+		ar_log("game_capture \"%s\" UNHOOKED", U8(w.name));
+	}
+	updateHooked(on ? "hooked" : "unhooked");
+}
+
+// Picks the game that counts from the followed sources: the most recently hooked one that is not excluded,
+// or an excluded app when nothing else is hooked.
+void Controller::updateHooked(const QString &reason)
+{
+	const Watched *best = nullptr;
+	for (const Watched &w : watched_) {
+		if (!w.h.on)
+			continue;
+		bool ex = isExcluded(w.h.exe), bestEx = best && isExcluded(best->h.exe);
+		if (!best || (bestEx && !ex) || (ex == bestEx && w.seq > best->seq))
+			best = &w;
+	}
+	Hooked nh = best ? best->h : Hooked();
 	bool was = gameActive();
-	if (!on && hooked_.on && !isExcluded(hooked_.exe)) {
+	bool changed = nh.on != hooked_.on || nh.exe != hooked_.exe || nh.title != hooked_.title;
+	if (was && changed) {
 		last_game_ = friendlyName(hooked_.title, hooked_.exe);
 		last_game_time_ = time(nullptr);
 	}
-	hooked_.on = on;
-	hooked_.exe = exe;
-	hooked_.title = title;
-	hooked_.cls = cls;
-	if (on)
-		ar_log("game_capture HOOKED exe=%s title=\"%s\" class=%s excluded=%s", U8(exe), U8(title), U8(cls),
-		       isExcluded(exe) ? "true" : "false");
-	else
-		ar_log("game_capture UNHOOKED");
-	if (was != gameActive() || on)
-		onGameStateChanged(on ? "hooked" : "unhooked");
+	hooked_ = nh;
+	if (was != gameActive() || (changed && nh.on))
+		onGameStateChanged(reason);
 }
 
-void Controller::queryHooked()
+void Controller::queryHooked(int idx, obs_source_t *src)
 {
-	if (!game_src_)
-		return;
-	proc_handler_t *ph = obs_source_get_proc_handler(game_src_);
+	Watched &w = watched_[idx];
+	proc_handler_t *ph = obs_source_get_proc_handler(src);
 	if (!ph)
 		return;
 	calldata_t cd = {};
@@ -712,14 +748,17 @@ void Controller::queryHooked()
 			const char *e = calldata_string(&cd, "executable");
 			const char *t = calldata_string(&cd, "title");
 			const char *c = calldata_string(&cd, "class");
-			setHooked(true, QString::fromUtf8(e ? e : ""), QString::fromUtf8(t ? t : ""),
-				  QString::fromUtf8(c ? c : ""));
+			w.h.on = true;
+			w.h.exe = QString::fromUtf8(e ? e : "");
+			w.h.title = QString::fromUtf8(t ? t : "");
+			w.h.cls = QString::fromUtf8(c ? c : "");
+			w.seq = ++hook_seq_;
+			ar_log("game_capture \"%s\" already hooked: exe=%s", U8(w.name), U8(w.h.exe));
 		} else {
-			hooked_ = Hooked();
-			ar_log("initial state: no game hooked");
+			w.h = Hooked();
 		}
 	} else {
-		ar_warn("get_hooked proc call failed");
+		ar_warn("get_hooked proc call failed on \"%s\"", U8(w.name));
 	}
 	calldata_free(&cd);
 }
@@ -1493,8 +1532,9 @@ void Controller::applyAudioRouting()
 		else if (a.type == "game")
 			game = inputMask(a, lim);
 	}
-	applyGameCaptureSettings(game);
-	for (uint32_t ch = 1; ch <= 6; ch++) {
+	applyGameCaptureSettings(game); // no-op with the user's own scenes (no plugin game capture)
+	// With the user's own scenes, OBS's global audio sources keep the tracks set in Advanced Audio Properties.
+	for (uint32_t ch = 1; ch <= 6 && !cfg_.ownScenes(); ch++) {
 		obs_source_t *src = obs_get_output_source(ch);
 		if (!src)
 			continue;
@@ -1696,11 +1736,14 @@ bool Controller::setupScene()
 void Controller::teardownScene()
 {
 	cancelGrace("scene teardown");
-	if (game_sh_) {
-		signal_handler_disconnect(game_sh_, "hooked", &Controller::hookedCb, this);
-		signal_handler_disconnect(game_sh_, "unhooked", &Controller::unhookedCb, this);
-		game_sh_ = nullptr;
+	if (global_sigs_) {
+		signal_handler_t *gsh = obs_get_signal_handler();
+		signal_handler_disconnect(gsh, "source_create", &Controller::sourceCreateCb, this);
+		signal_handler_disconnect(gsh, "source_remove", &Controller::sourceGoneCb, this);
+		signal_handler_disconnect(gsh, "source_destroy", &Controller::sourceGoneCb, this);
+		global_sigs_ = false;
 	}
+	unwatchAll();
 	hooked_ = Hooked();
 	if (desk_item_) {
 		obs_sceneitem_release(desk_item_);
@@ -1724,46 +1767,160 @@ void Controller::teardownScene()
 	setup_done_ = false;
 }
 
-void Controller::hookedCb(void *, calldata_t *cd)
+// data is the game_capture source the handler was connected to
+void Controller::hookedCb(void *data, calldata_t *cd)
 {
+	obs_source_t *src = static_cast<obs_source_t *>(data);
 	const char *e = calldata_string(cd, "executable");
 	const char *t = calldata_string(cd, "title");
 	const char *c = calldata_string(cd, "class");
 	QString exe = QString::fromUtf8(e ? e : ""), title = QString::fromUtf8(t ? t : ""),
 		cls = QString::fromUtf8(c ? c : "");
-	post_ui([exe, title, cls] {
+	post_ui([src, exe, title, cls] { Controller::get().onSourceHook(src, true, exe, title, cls); });
+}
+
+void Controller::unhookedCb(void *data, calldata_t *)
+{
+	obs_source_t *src = static_cast<obs_source_t *>(data);
+	post_ui([src] { Controller::get().onSourceHook(src, false, "", "", ""); });
+}
+
+// src must be a live source the caller holds a reference to
+void Controller::watchGameSource(obs_source_t *src)
+{
+	if (!src)
+		return;
+	for (const Watched &w : watched_)
+		if (w.key == src)
+			return;
+	signal_handler_t *sh = obs_source_get_signal_handler(src);
+	if (!sh) {
+		ar_warn("no signal handler on \"%s\"", obs_source_get_name(src));
+		return;
+	}
+	Watched w;
+	w.key = src;
+	w.weak = obs_source_get_weak_source(src);
+	w.name = QString::fromUtf8(obs_source_get_name(src));
+	watched_.append(w);
+	signal_handler_connect(sh, "hooked", &Controller::hookedCb, src);
+	signal_handler_connect(sh, "unhooked", &Controller::unhookedCb, src);
+	ar_log("following game capture \"%s\"", U8(w.name));
+	queryHooked(watched_.size() - 1, src);
+}
+
+void Controller::unwatchGameSource(obs_source_t *key)
+{
+	for (int i = 0; i < watched_.size(); i++) {
+		Watched &w = watched_[i];
+		if (w.key != key)
+			continue;
+		// a source that is already being destroyed takes its signal handler (and our connection) with it
+		if (obs_source_t *src = obs_weak_source_get_source(w.weak)) {
+			signal_handler_t *sh = obs_source_get_signal_handler(src);
+			if (sh) {
+				signal_handler_disconnect(sh, "hooked", &Controller::hookedCb, key);
+				signal_handler_disconnect(sh, "unhooked", &Controller::unhookedCb, key);
+			}
+			obs_source_release(src);
+		}
+		obs_weak_source_release(w.weak);
+		ar_log("no longer following game capture \"%s\"", U8(w.name));
+		watched_.removeAt(i);
+		return;
+	}
+}
+
+void Controller::unwatchAll()
+{
+	while (!watched_.isEmpty())
+		unwatchGameSource(watched_.last().key);
+}
+
+static bool isGameCapture(obs_source_t *src)
+{
+	const char *id = obs_source_get_unversioned_id(src);
+	return id && strcmp(id, "game_capture") == 0;
+}
+
+void Controller::watchAllGameSources()
+{
+	QList<obs_source_t *> found;
+	obs_enum_sources(
+		[](void *param, obs_source_t *src) {
+			if (isGameCapture(src) && !obs_source_removed(src)) {
+				if (obs_source_t *ref = obs_source_get_ref(src))
+					static_cast<QList<obs_source_t *> *>(param)->append(ref);
+			}
+			return true;
+		},
+		&found);
+	for (obs_source_t *src : found) {
+		watchGameSource(src);
+		obs_source_release(src);
+	}
+}
+
+// own-scenes mode: a Game Capture source added to the collection is followed right away
+void Controller::sourceCreateCb(void *, calldata_t *cd)
+{
+	obs_source_t *src = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+	if (!src || !isGameCapture(src))
+		return;
+	obs_weak_source_t *weak = obs_source_get_weak_source(src);
+	post_ui([weak] {
+		obs_source_t *s = obs_weak_source_get_source(weak);
+		obs_weak_source_release(weak);
+		if (!s)
+			return;
 		Controller &ctl = Controller::get();
-		if (ctl.game_sh_)
-			ctl.setHooked(true, exe, title, cls);
+		if (ctl.global_sigs_ && !ctl.shut_ && !obs_source_removed(s)) {
+			ctl.watchGameSource(s);
+			ctl.updateHooked("game capture added");
+			ctl.notifyStatus();
+		}
+		obs_source_release(s);
 	});
 }
 
-void Controller::unhookedCb(void *, calldata_t *)
+void Controller::sourceGoneCb(void *, calldata_t *cd)
 {
-	post_ui([] {
+	obs_source_t *src = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+	if (!src || !isGameCapture(src))
+		return;
+	// src is used only as a key from here on: it may already be freed when this runs
+	post_ui([src] {
 		Controller &ctl = Controller::get();
-		if (ctl.game_sh_)
-			ctl.setHooked(false, "", "", "");
+		if (!ctl.global_sigs_ || ctl.shut_)
+			return;
+		ctl.unwatchGameSource(src);
+		ctl.updateHooked("game capture removed");
+		ctl.notifyStatus();
 	});
 }
 
 void Controller::setup()
 {
 	teardownScene();
-	if (!setupScene()) {
+	if (!cfg_.ownScenes() && !setupScene()) {
 		ar_warn("scene setup incomplete");
 		return;
 	}
-	game_sh_ = obs_source_get_signal_handler(game_src_);
-	if (game_sh_) {
-		signal_handler_connect(game_sh_, "hooked", &Controller::hookedCb, this);
-		signal_handler_connect(game_sh_, "unhooked", &Controller::unhookedCb, this);
-		ar_log("connected to game_capture signals");
-	} else {
-		ar_warn("no signal handler on %s", GAME_NAME);
-	}
 	applyAudioRouting();
-	queryHooked();
+	if (cfg_.ownScenes()) {
+		signal_handler_t *gsh = obs_get_signal_handler();
+		signal_handler_connect(gsh, "source_create", &Controller::sourceCreateCb, this);
+		signal_handler_connect(gsh, "source_remove", &Controller::sourceGoneCb, this);
+		signal_handler_connect(gsh, "source_destroy", &Controller::sourceGoneCb, this);
+		global_sigs_ = true;
+		watchAllGameSources();
+		ar_log("using the scenes of the collection: following %d game capture source(s)", (int)watched_.size());
+	} else {
+		watchGameSource(game_src_);
+	}
+	updateHooked("setup");
+	if (!hooked_.on)
+		ar_log("initial state: no game hooked");
 	applyVisibility("setup");
 	setup_done_ = true;
 	applyTrigger("setup", false);
@@ -1782,6 +1939,10 @@ void Controller::applyConfig(const Config &c)
 	applySystemSettings();
 	if (desk_src_ && !c.monitor_id.isEmpty() && c.monitor_id != old.monitor_id)
 		ensureMonitor();
+	if (loaded_ && !shut_ && old.scene_mode != c.scene_mode) {
+		ar_log("scenes: %s", c.ownScenes() ? "the collection's own scenes" : "the AutoReplay scene");
+		setup(); // rebuilds game detection and, for the AutoReplay scene, the scene itself
+	}
 	if (setup_done_) {
 		bool encDiff = old.encoderParamsDiffer(c);
 		bool outDiff = old.outputParamsDiffer(c);
@@ -1796,7 +1957,9 @@ void Controller::applyConfig(const Config &c)
 		}
 		applyAudioRouting(); // masks/inputs apply live; track count changes restart via outDiff
 		bool trig = old.start_trigger != c.start_trigger || old.capture_mode != c.capture_mode ||
+			    old.scene_mode != c.scene_mode ||
 			    old.stop_on_game_exit != c.stop_on_game_exit || old.excluded != c.excluded;
+		updateHooked("settings changed");       // the excluded list decides which hooked app counts
 		onGameStateChanged("settings changed"); // refreshes visibility, hooks/exclusion effects
 		if (trig)
 			applyTrigger("settings changed", true);
@@ -1845,6 +2008,14 @@ QString Controller::pendingNotice() const
 {
 	if (pending_enc_ && recordingBusy())
 		return "Pending: encoder/audio changes apply when the recording stops";
+	return QString();
+}
+
+QString Controller::sceneNotice() const
+{
+	if (cfg_.ownScenes() && setup_done_ && watched_.isEmpty())
+		return "No Game Capture source in this scene collection: games are not detected, so clips are named "
+		       "\"Desktop\" and \"When a game launches\" never starts the replay.";
 	return QString();
 }
 

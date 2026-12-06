@@ -35,6 +35,10 @@ struct Config {
 	int audio_bitrate = 192;
 	bool switch_scene = true;
 	QString monitor_id;
+	// scenes: "plugin" = the plugin's own AutoReplay scene (game/desktop auto switch);
+	// "own" = record whatever OBS shows, detect games through the user's Game Capture sources
+	QString scene_mode = "plugin"; // plugin | own
+	bool ownScenes() const { return scene_mode == "own"; }
 
 	// quick clip
 	bool quick_enabled = true;

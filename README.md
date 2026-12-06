@@ -59,6 +59,14 @@ Press **Alt+F10** to save the last 5 minutes. A pop-up and a chime confirm the s
 
 To control it with the mouse, turn on **Docks → AutoReplay** and place the dock wherever you like, for example next to **Controls**.
 
+### Using your own scenes
+
+Already have scenes set up with overlays, cameras and audio? Set **Scenes** to **My own scenes** on the settings page. AutoReplay then records whatever OBS is showing and leaves your scenes, sources and audio track settings alone:
+
+- Games are detected through the **Game Capture** sources in your scenes, so a game counts while a scene containing its Game Capture is live. Clips are still named after the game, and *When a game launches* still works. Without any Game Capture source, clips are named `Desktop …`.
+- Audio comes from the sources in your scenes, on the tracks set in OBS's **Edit → Advanced Audio Properties**. The *Desktop (OBS)*, *Mic (OBS)* and *Game* audio inputs are ignored; device and application inputs still work.
+- *Capture mode*, *Desktop monitor* and *Switch to the AutoReplay scene* do not apply. You can delete the AutoReplay scene; it is only recreated if you switch back.
+
 Open the settings from **Tools → AutoReplay Settings…** or **File → Settings → AutoReplay**. Changes take effect with **Apply** or **OK**.
 
 ## Hotkeys
@@ -82,8 +90,9 @@ The main page shows what most people need. Everything technical sits under **Adv
 
 | Setting | What it does |
 |---|---|
+| **Scenes** | *AutoReplay scene* (set up automatically, switches between game and desktop) or *My own scenes* (see [Using your own scenes](#using-your-own-scenes)). |
 | **Start instant replay** | *When OBS starts*, *When a game launches* or *Manual only* (use the on/off hotkey). |
-| **Capture mode** | *Game and desktop* switches automatically. *Game only* runs the replay only while a game is running. *Desktop only* never captures games. |
+| **Capture mode** | AutoReplay scene only. *Game and desktop* switches automatically. *Game only* runs the replay only while a game is running. *Desktop only* never captures games. |
 | **Desktop monitor** | Which monitor the desktop capture records (shown only with more than one monitor). |
 | **Replay length** | How much is kept, e.g. `5 min` or `90 s`. You can type `4:30`, `5` (minutes) or `2 min 15 s`. |
 | **Stop when the game exits** | Stops the replay a set time after the game closes (shown when replay starts with a game). |
