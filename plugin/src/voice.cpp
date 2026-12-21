@@ -22,7 +22,11 @@ namespace {
 
 constexpr ULONGLONG kGrammarId = 1;
 constexpr const wchar_t *kRuleName = L"ARClipCommand";
-constexpr ULONGLONG kInterest = SPFEI(SPEI_RECOGNITION);
+constexpr const wchar_t *kPhraseProp = L"phrase";
+constexpr float kUnsureMargin = 0.03f;
+
+// FALSE_RECOGNITION: utterances the engine judged too unsure to accept; read for near-miss logging
+constexpr ULONGLONG kInterest = SPFEI(SPEI_RECOGNITION) | SPFEI(SPEI_FALSE_RECOGNITION);
 
 // One recognizer thread. Each thread owns its own stop flag and events, so a thread that is still winding down
 // (SAPI teardown can be slow) can never be mistaken for, or revived by, a newer one.
@@ -45,6 +49,7 @@ Options g_opts;
 QString g_status = QStringLiteral("Off");
 std::function<void(const QString &, float)> g_on_phrase;
 std::function<void(const QString &)> g_on_status;
+std::function<void(const QString &, float, const QString &)> g_on_rejected;
 
 std::shared_ptr<Worker> g_worker;               // the live thread, if any
 std::vector<std::shared_ptr<Worker>> g_retired; // stopped threads that may still be finishing
@@ -124,6 +129,31 @@ void safeRelease(T *&p)
 	}
 }
 
+// Words said as letters ("OBS", "GG") must be in the grammar as letters: the recognizer only knows them as
+// a made-up word, and real speech of the letters scores near zero against it. A word counts as letters when it is
+// written in capitals, has no vowel, or is "obs". Only the spelled form is offered: talk that happens to sound
+// like the made-up word was the main source of false triggers.
+QString spokenForm(const QString &word)
+{
+	if (word.size() < 2 || word.size() > 5)
+		return word;
+	bool letters = true, upper = true, vowel = false;
+	for (QChar c : word) {
+		letters = letters && c.isLetter() && c.unicode() < 128;
+		upper = upper && c.isUpper();
+		vowel = vowel || QStringLiteral("aeiouy").contains(c.toLower());
+	}
+	if (!letters || !(upper || !vowel || word.compare(QStringLiteral("obs"), Qt::CaseInsensitive) == 0))
+		return word;
+	QStringList spelled;
+	for (QChar c : word)
+		spelled.append(QString(c.toLower()));
+	return spelled.join(' ');
+}
+
+// Each phrase sits between optional wildcards ("..." garbage) so it is still found when spoken straight after or
+// before other speech: without them SAPI must fit the whole utterance to the phrase and rejects it. The first
+// word of every phrase carries the phrase's index as a property, so the result says which phrase was heard.
 bool buildGrammar(ISpRecoContext *ctx, const QStringList &phrases, ISpRecoGrammar **outGrammar)
 {
 	*outGrammar = nullptr;
@@ -133,16 +163,39 @@ bool buildGrammar(ISpRecoContext *ctx, const QStringList &phrases, ISpRecoGramma
 	if (FAILED(ctx->CreateGrammar(kGrammarId, &gr)))
 		return false;
 
-	SPSTATEHANDLE rule = nullptr;
+	SPSTATEHANDLE rule = nullptr, before = nullptr, after = nullptr;
 	HRESULT hr = gr->GetRule(kRuleName, 0, SPRAF_TopLevel | SPRAF_Active, TRUE, &rule);
-	if (SUCCEEDED(hr)) {
-		for (const QString &p : phrases) {
-			const std::wstring w = p.toStdWString();
-			hr = gr->AddWordTransition(rule, nullptr, w.c_str(), L" ", SPWT_LEXICAL, 1.0f, nullptr);
+	if (SUCCEEDED(hr))
+		hr = gr->CreateNewState(rule, &before);
+	if (SUCCEEDED(hr))
+		hr = gr->CreateNewState(rule, &after);
+	// leading speech: nothing, or anything
+	if (SUCCEEDED(hr))
+		hr = gr->AddWordTransition(rule, before, nullptr, nullptr, SPWT_LEXICAL, 1.0f, nullptr);
+	if (SUCCEEDED(hr))
+		hr = gr->AddRuleTransition(rule, before, SPRULETRANS_WILDCARD, 1.0f, nullptr);
+	for (int i = 0; SUCCEEDED(hr) && i < phrases.size(); i++) {
+		const QStringList words = phrases[i].split(' ', Qt::SkipEmptyParts);
+		SPSTATEHANDLE from = before;
+		for (int k = 0; SUCCEEDED(hr) && k < words.size(); k++) {
+			SPSTATEHANDLE to = after;
+			if (k + 1 < words.size())
+				hr = gr->CreateNewState(rule, &to);
 			if (FAILED(hr))
 				break;
+			SPPROPERTYINFO prop = {};
+			prop.pszName = kPhraseProp;
+			prop.ulId = (ULONG)i + 1;
+			const std::wstring w = spokenForm(words[k]).toStdWString();
+			hr = gr->AddWordTransition(from, to, w.c_str(), L" ", SPWT_LEXICAL, 1.0f, k == 0 ? &prop : nullptr);
+			from = to;
 		}
 	}
+	// trailing speech: nothing, or anything
+	if (SUCCEEDED(hr))
+		hr = gr->AddWordTransition(after, nullptr, nullptr, nullptr, SPWT_LEXICAL, 1.0f, nullptr);
+	if (SUCCEEDED(hr))
+		hr = gr->AddRuleTransition(after, nullptr, SPRULETRANS_WILDCARD, 1.0f, nullptr);
 	if (SUCCEEDED(hr))
 		hr = gr->Commit(0);
 	if (SUCCEEDED(hr))
@@ -155,57 +208,156 @@ bool buildGrammar(ISpRecoContext *ctx, const QStringList &phrases, ISpRecoGramma
 	return true;
 }
 
-bool bindDefaultAudioInput(ISpRecognizer *rec)
+ISpObjectTokenCategory *audioInCategory()
 {
 	ISpObjectTokenCategory *cat = nullptr;
-	HRESULT hr = CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_INPROC_SERVER,
-				      IID_ISpObjectTokenCategory, reinterpret_cast<void **>(&cat));
-	if (FAILED(hr))
-		return false;
-	hr = cat->SetId(SPCAT_AUDIOIN, FALSE);
-	wchar_t *tokenId = nullptr;
-	if (SUCCEEDED(hr))
-		hr = cat->GetDefaultTokenId(&tokenId);
-	ISpObjectToken *tok = nullptr;
-	if (SUCCEEDED(hr) && tokenId) {
-		hr = CoCreateInstance(CLSID_SpObjectToken, nullptr, CLSCTX_INPROC_SERVER, IID_ISpObjectToken,
-				      reinterpret_cast<void **>(&tok));
-		if (SUCCEEDED(hr))
-			hr = tok->SetId(nullptr, tokenId, FALSE);
-	}
-	if (tokenId)
-		CoTaskMemFree(tokenId);
-	safeRelease(cat);
-	if (SUCCEEDED(hr) && tok)
-		hr = rec->SetInput(tok, TRUE); // shared capture endpoint (safe with Discord/games/OBS)
-	safeRelease(tok);
-	return SUCCEEDED(hr);
+	if (FAILED(CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_INPROC_SERVER,
+				    IID_ISpObjectTokenCategory, reinterpret_cast<void **>(&cat))))
+		return nullptr;
+	if (FAILED(cat->SetId(SPCAT_AUDIOIN, FALSE)))
+		safeRelease(cat);
+	return cat;
 }
 
-bool extractMatch(ISpRecoResult *res, float minConfidence, QString *outPhrase, float *outConf)
+// Calls fn(token, id) for every SAPI audio input; stops early when fn returns true.
+template <class Fn>
+void forEachAudioIn(ISpObjectTokenCategory *cat, Fn &&fn)
+{
+	IEnumSpObjectTokens *en = nullptr;
+	if (FAILED(cat->EnumTokens(nullptr, nullptr, &en)) || !en)
+		return;
+	ISpObjectToken *tok = nullptr;
+	ULONG got = 0;
+	while (en->Next(1, &tok, &got) == S_OK && got == 1 && tok) {
+		wchar_t *id = nullptr;
+		bool done = false;
+		if (SUCCEEDED(tok->GetId(&id)) && id)
+			done = fn(tok, QString::fromWCharArray(id));
+		if (id)
+			CoTaskMemFree(id);
+		safeRelease(tok);
+		if (done)
+			break;
+	}
+	safeRelease(en);
+}
+
+QString tokenName(ISpObjectToken *tok)
+{
+	wchar_t *name = nullptr;
+	QString out;
+	if (SUCCEEDED(tok->GetStringValue(nullptr, &name)) && name)
+		out = QString::fromWCharArray(name);
+	if (name)
+		CoTaskMemFree(name);
+	return out;
+}
+
+enum class MicBind { Chosen, DefaultFallback, Failed };
+
+// Uses the microphone with token id `micId`, or the Windows default recording device when micId is empty or
+// that device is gone. `outName` receives the device's name for the status line.
+MicBind bindAudioInput(ISpRecognizer *rec, const QString &micId, QString *outName)
+{
+	ISpObjectTokenCategory *cat = audioInCategory();
+	if (!cat)
+		return MicBind::Failed;
+	ISpObjectToken *tok = nullptr;
+	if (!micId.isEmpty())
+		forEachAudioIn(cat, [&](ISpObjectToken *t, const QString &id) {
+			if (id.compare(micId, Qt::CaseInsensitive) != 0)
+				return false;
+			tok = t;
+			tok->AddRef();
+			return true;
+		});
+	const bool chosen = tok != nullptr;
+	HRESULT hr = S_OK;
+	if (!tok) {
+		wchar_t *tokenId = nullptr;
+		hr = cat->GetDefaultTokenId(&tokenId);
+		if (SUCCEEDED(hr) && tokenId) {
+			hr = CoCreateInstance(CLSID_SpObjectToken, nullptr, CLSCTX_INPROC_SERVER, IID_ISpObjectToken,
+					      reinterpret_cast<void **>(&tok));
+			if (SUCCEEDED(hr))
+				hr = tok->SetId(nullptr, tokenId, FALSE);
+		}
+		if (tokenId)
+			CoTaskMemFree(tokenId);
+	}
+	safeRelease(cat);
+	if (SUCCEEDED(hr) && tok) {
+		if (outName)
+			*outName = tokenName(tok);
+		hr = rec->SetInput(tok, TRUE); // shared capture endpoint (safe with Discord/games/OBS)
+	} else if (SUCCEEDED(hr)) {
+		hr = E_FAIL;
+	}
+	safeRelease(tok);
+	if (FAILED(hr))
+		return MicBind::Failed;
+	return chosen || micId.isEmpty() ? MicBind::Chosen : MicBind::DefaultFallback;
+}
+
+float discreteConfidence(signed char c)
+{
+	return c == SP_HIGH_CONFIDENCE ? 0.90f : c == SP_NORMAL_CONFIDENCE ? 0.65f : 0.30f;
+}
+
+struct Heard {
+	QString phrase;
+	float conf = 0.0f; // mean confidence of the phrase's own words (not the speech around it)
+};
+
+// Reads which phrase a result holds and how sure the engine is of its words. Returns false when the result
+// holds none of our phrases.
+bool readResult(ISpRecoResult *res, const QStringList &phrases, Heard *out)
 {
 	SPPHRASE *phrase = nullptr;
 	if (FAILED(res->GetPhrase(&phrase)) || !phrase)
 		return false;
-	float conf = phrase->Rule.SREngineConfidence;
-	if (conf < 0.0f) {
-		// Some engines report discrete confidence when SREngineConfidence is unset.
-		conf = phrase->Rule.Confidence == SP_HIGH_CONFIDENCE   ? 0.90f
-		       : phrase->Rule.Confidence == SP_NORMAL_CONFIDENCE ? 0.65f
-									 : 0.30f;
+	int idx = -1;
+	for (const SPPHRASEPROPERTY *p = phrase->pProperties; p; p = p->pNextSibling)
+		if (p->pszName && wcscmp(p->pszName, kPhraseProp) == 0 && p->ulId >= 1 && p->ulId <= (ULONG)phrases.size()) {
+			idx = (int)p->ulId - 1;
+			break;
+		}
+	float sum = 0.0f;
+	int n = 0;
+	for (ULONG e = 0; e < phrase->Rule.ulCountOfElements; e++) {
+		const SPPHRASEELEMENT &el = phrase->pElements[e];
+		if (el.pszDisplayText && wcscmp(el.pszDisplayText, SPWILDCARD) == 0)
+			continue; // speech around the phrase
+		const float c = el.SREngineConfidence >= 0.0f ? el.SREngineConfidence : discreteConfidence(el.ActualConfidence);
+		sum += c;
+		n++;
 	}
-	wchar_t *text = nullptr;
-	const bool gotText = SUCCEEDED(res->GetText(SP_GETWHOLEPHRASE, SP_GETWHOLEPHRASE, FALSE, &text, nullptr)) && text;
-	const QString matched = gotText ? QString::fromWCharArray(text) : QString();
-	if (text)
-		CoTaskMemFree(text);
+	if (n == 0) { // some engines only report the rule's confidence
+		sum = phrase->Rule.SREngineConfidence >= 0.0f ? phrase->Rule.SREngineConfidence
+							      : discreteConfidence(phrase->Rule.Confidence);
+		n = 1;
+	}
 	CoTaskMemFree(phrase);
+	if (idx < 0)
+		return false;
+	out->phrase = phrases[idx];
+	out->conf = sum / (float)n;
+	return true;
+}
 
-	if (outConf)
-		*outConf = conf;
-	if (outPhrase)
-		*outPhrase = matched;
-	return !matched.isEmpty() && conf >= minConfidence;
+// Why a heard phrase is not acted on; empty when it is accepted. No single word is held to a minimum: accents
+// often leave one word scored near zero ("clip") while the rest of the phrase is clear.
+QString rejectReason(const Heard &h, bool engineAccepted, float minConfidence)
+{
+	// The engine's own accept/reject cut is fixed and strict for accented speech; a result it was unsure of is
+	// still taken when the phrase scored a little above the user's sensitivity. Plain talk never carries one of
+	// our phrases at all, so this does not let chatter through.
+	if (!engineAccepted && h.conf < minConfidence + kUnsureMargin)
+		return QStringLiteral("speech engine unsure, confidence below %1")
+			.arg(minConfidence + kUnsureMargin, 0, 'f', 2);
+	if (h.conf < minConfidence)
+		return QStringLiteral("confidence below %1").arg(minConfidence, 0, 'f', 2);
+	return QString();
 }
 
 void workerMain(std::shared_ptr<Worker> w)
@@ -245,7 +397,9 @@ void workerMain(std::shared_ptr<Worker> w)
 			continue;
 		}
 
-		if (!bindDefaultAudioInput(rec)) {
+		QString micName;
+		const MicBind bound = bindAudioInput(rec, opts.mic_id, &micName);
+		if (bound == MicBind::Failed) {
 			safeRelease(rec);
 			setStatus(w.get(), QStringLiteral("No microphone available"));
 			idleWait(*w, 5000);
@@ -269,7 +423,12 @@ void workerMain(std::shared_ptr<Worker> w)
 			continue;
 		}
 
-		setStatus(w.get(), QStringLiteral("Listening"));
+		QString listening = QStringLiteral("Listening");
+		if (bound == MicBind::DefaultFallback)
+			listening += QStringLiteral(" (selected microphone not found, using the Windows default)");
+		else if (!micName.isEmpty())
+			listening += QStringLiteral(" on %1").arg(micName);
+		setStatus(w.get(), listening);
 		ULONGLONG lastTrigger = 0;
 		bool triggered = false;
 
@@ -291,30 +450,40 @@ void workerMain(std::shared_ptr<Worker> w)
 			SPEVENT spev = {};
 			ULONG fetched = 0;
 			while (ctx->GetEvents(1, &spev, &fetched) == S_OK && fetched == 1) {
-				if (spev.eEventId == SPEI_RECOGNITION && spev.lParam) {
+				const bool reco = spev.eEventId == SPEI_RECOGNITION;
+				if ((reco || spev.eEventId == SPEI_FALSE_RECOGNITION) && spev.lParam &&
+				    spev.elParamType == SPET_LPARAM_IS_OBJECT) {
 					auto *res = reinterpret_cast<ISpRecoResult *>(spev.lParam);
-					QString matched;
-					float conf = 0.0f;
-					if (extractMatch(res, opts.min_confidence, &matched, &conf)) {
+					Heard heard;
+					// a false recognition without one of our phrases is just other talk: ignore it
+					if (readResult(res, phrases, &heard)) {
 						const ULONGLONG now = GetTickCount64();
-						if (!triggered || now - lastTrigger >= (ULONGLONG)opts.cooldown_sec * 1000ULL) {
+						QString why = rejectReason(heard, reco, opts.min_confidence);
+						if (why.isEmpty() && triggered && now - lastTrigger < (ULONGLONG)opts.cooldown_sec * 1000ULL)
+							why = QStringLiteral("cooldown");
+						if (why.isEmpty()) {
 							triggered = true;
 							lastTrigger = now;
-							std::function<void(const QString &, float)> cb;
-							{
-								QMutexLocker lk(&g_state_mtx);
-								if (!w->stop.load())
-									cb = g_on_phrase;
+						}
+						std::function<void(const QString &, float)> onPhrase;
+						std::function<void(const QString &, float, const QString &)> onRejected;
+						{
+							QMutexLocker lk(&g_state_mtx);
+							if (!w->stop.load()) {
+								onPhrase = g_on_phrase;
+								onRejected = g_on_rejected;
 							}
-							if (cb)
-								cb(matched, conf);
+						}
+						if (why.isEmpty()) {
+							if (onPhrase)
+								onPhrase(heard.phrase, heard.conf);
+						} else if (onRejected) {
+							onRejected(heard.phrase, heard.conf, why);
 						}
 					}
-					if (spev.elParamType == SPET_LPARAM_IS_OBJECT)
-						res->Release();
-				} else if (spev.elParamType == SPET_LPARAM_IS_OBJECT && spev.lParam) {
-					reinterpret_cast<IUnknown *>(spev.lParam)->Release();
 				}
+				if (spev.elParamType == SPET_LPARAM_IS_OBJECT && spev.lParam)
+					reinterpret_cast<IUnknown *>(spev.lParam)->Release();
 				memset(&spev, 0, sizeof(spev));
 			}
 		}
@@ -360,13 +529,15 @@ void pruneRetired()
 } // namespace
 
 void start(const Options &opts, std::function<void(const QString &phrase, float conf)> onPhrase,
-	   std::function<void(const QString &status)> onStatus)
+	   std::function<void(const QString &status)> onStatus,
+	   std::function<void(const QString &phrase, float conf, const QString &why)> onRejected)
 {
 	{
 		QMutexLocker lk(&g_state_mtx);
 		g_opts = opts;
 		g_on_phrase = std::move(onPhrase);
 		g_on_status = std::move(onStatus);
+		g_on_rejected = std::move(onRejected);
 	}
 	pruneRetired();
 	if (!opts.enabled) {
@@ -400,6 +571,7 @@ void stop(bool forShutdown)
 		QMutexLocker lk(&g_state_mtx);
 		g_on_phrase = nullptr;
 		g_on_status = nullptr;
+		g_on_rejected = nullptr;
 	}
 	// The module is about to be unloaded, so no thread may still be running its code. SAPI's audio teardown
 	// can occasionally stall inside winmm / MMDevAPI; give it a bounded wait so OBS still exits quickly, and if
@@ -420,6 +592,23 @@ void stop(bool forShutdown)
 		return;
 	}
 	g_retired.clear();
+}
+
+QVector<Microphone> microphones()
+{
+	QVector<Microphone> out;
+	const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // S_FALSE / RPC_E_CHANGED_MODE are fine
+	if (ISpObjectTokenCategory *cat = audioInCategory()) {
+		forEachAudioIn(cat, [&](ISpObjectToken *t, const QString &id) {
+			const QString name = tokenName(t);
+			out.append({id, name.isEmpty() ? id : name});
+			return false;
+		});
+		safeRelease(cat);
+	}
+	if (SUCCEEDED(coHr))
+		CoUninitialize();
+	return out;
 }
 
 int threadsAlive()
@@ -470,7 +659,7 @@ QString testWav(const QString &wavPath, const QString &phrasesRaw, float minConf
 	if (SUCCEEDED(hr))
 		hr = rec->CreateRecoContext(&ctx);
 	if (SUCCEEDED(hr)) {
-		const ULONGLONG interest = SPFEI(SPEI_RECOGNITION) | SPFEI(SPEI_END_SR_STREAM);
+		const ULONGLONG interest = kInterest | SPFEI(SPEI_END_SR_STREAM);
 		hr = ctx->SetInterest(interest, interest);
 	}
 	if (SUCCEEDED(hr) && !buildGrammar(ctx, phrases, &gr))
@@ -488,26 +677,26 @@ QString testWav(const QString &wavPath, const QString &phrasesRaw, float minConf
 			SPEVENT spev = {};
 			ULONG fetched = 0;
 			while (ctx->GetEvents(1, &spev, &fetched) == S_OK && fetched == 1) {
-				if (spev.eEventId == SPEI_RECOGNITION && spev.lParam) {
+				const bool reco = spev.eEventId == SPEI_RECOGNITION;
+				if ((reco || spev.eEventId == SPEI_FALSE_RECOGNITION) && spev.lParam &&
+				    spev.elParamType == SPET_LPARAM_IS_OBJECT) {
 					auto *res = reinterpret_cast<ISpRecoResult *>(spev.lParam);
-					QString matched;
-					float conf = 0.0f;
-					if (extractMatch(res, minConfidence, &matched, &conf)) {
-						result = matched;
-						if (outConf)
-							*outConf = conf;
-						done = true;
-					} else if (outConf && conf > *outConf) {
-						*outConf = conf;
+					Heard heard;
+					if (readResult(res, phrases, &heard)) {
+						if (rejectReason(heard, reco, minConfidence).isEmpty()) {
+							result = heard.phrase;
+							if (outConf)
+								*outConf = heard.conf;
+							done = true;
+						} else if (outConf && heard.conf > *outConf) {
+							*outConf = heard.conf;
+						}
 					}
-					if (spev.elParamType == SPET_LPARAM_IS_OBJECT)
-						res->Release();
-				} else {
-					if (spev.eEventId == SPEI_END_SR_STREAM)
-						done = true;
-					if (spev.elParamType == SPET_LPARAM_IS_OBJECT && spev.lParam)
-						reinterpret_cast<IUnknown *>(spev.lParam)->Release();
+				} else if (spev.eEventId == SPEI_END_SR_STREAM) {
+					done = true;
 				}
+				if (spev.elParamType == SPET_LPARAM_IS_OBJECT && spev.lParam)
+					reinterpret_cast<IUnknown *>(spev.lParam)->Release();
 				memset(&spev, 0, sizeof(spev));
 			}
 		}

@@ -175,12 +175,14 @@ void loadConfig(Config &c, obs_data_t *d)
 	obs_data_set_default_string(d, "nvenc_preset", "p4");
 	obs_data_set_default_string(d, "output_scale", "canvas");
 	obs_data_set_default_string(d, "process_priority", "above_normal");
+	obs_data_set_default_bool(d, "clean_windows_shutdown", true);
 	obs_data_set_default_bool(d, "overlay_enabled", true);
 	obs_data_set_default_int(d, "overlay_corner", 1);
 	obs_data_set_default_bool(d, "voice_enabled", false);
 	obs_data_set_default_string(d, "voice_phrases", "obs clip that");
 	obs_data_set_default_string(d, "voice_sensitivity", "medium");
 	obs_data_set_default_int(d, "voice_cooldown_sec", 3);
+	obs_data_set_default_string(d, "voice_mic", "");
 	obs_data_set_default_string(d, "notify_sound", "chime");
 	obs_data_set_default_int(d, "notify_volume", 70);
 
@@ -243,6 +245,7 @@ void loadConfig(Config &c, obs_data_t *d)
 		c.name_file = QString::fromUtf8((ren || per) ? pre[0].file : pre[3].file);
 	}
 	c.process_priority = QString::fromUtf8(obs_data_get_string(d, "process_priority"));
+	c.clean_windows_shutdown = obs_data_get_bool(d, "clean_windows_shutdown");
 	if (!QStringList{"normal", "above_normal", "high"}.contains(c.process_priority))
 		c.process_priority = "above_normal";
 	c.overlay_enabled = obs_data_get_bool(d, "overlay_enabled");
@@ -255,6 +258,7 @@ void loadConfig(Config &c, obs_data_t *d)
 	if (!QStringList{"low", "medium", "high"}.contains(c.voice_sensitivity))
 		c.voice_sensitivity = "medium";
 	c.voice_cooldown_sec = qBound(1, (int)obs_data_get_int(d, "voice_cooldown_sec"), 30);
+	c.voice_mic = QString::fromUtf8(obs_data_get_string(d, "voice_mic"));
 	if (c.stop_grace_sec < 0)
 		c.stop_grace_sec = 0;
 	if (c.replay_seconds < 5)
@@ -297,10 +301,12 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_unset_user_value(d, "rename_clips");
 	obs_data_unset_user_value(d, "per_game_folders");
 	obs_data_set_string(d, "process_priority", U8(c.process_priority));
+	obs_data_set_bool(d, "clean_windows_shutdown", c.clean_windows_shutdown);
 	obs_data_set_bool(d, "overlay_enabled", c.overlay_enabled);
 	obs_data_set_int(d, "overlay_corner", c.overlay_corner);
 	obs_data_set_bool(d, "voice_enabled", c.voice_enabled);
 	obs_data_set_string(d, "voice_phrases", U8(c.voice_phrases));
 	obs_data_set_string(d, "voice_sensitivity", U8(c.voice_sensitivity));
 	obs_data_set_int(d, "voice_cooldown_sec", c.voice_cooldown_sec);
+	obs_data_set_string(d, "voice_mic", U8(c.voice_mic));
 }

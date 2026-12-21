@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <sapi.h>
 #include <QDir>
+#include <QRegularExpression>
 #include <atomic>
 #include <functional>
 #include <mutex>
@@ -82,11 +83,38 @@ static void recognitionTests(const QString &dir)
 	printf("  'save replay'   -> \"%s\" conf=%.2f\n", qPrintable(m), conf);
 	CHECK(m.compare("save replay", Qt::CaseInsensitive) == 0, "phrase 2 recognized (got \"%s\" %.2f)",
 	      qPrintable(m), conf);
-	m = VoiceTrigger::testWav(no, grammar, 0.65f, &conf, &err);
+	// medium sensitivity, as the plugin sets it
+	const float med = 0.50f;
+	m = VoiceTrigger::testWav(no, grammar, med, &conf, &err);
 	printf("  unrelated speech -> \"%s\" best conf=%.2f\n", qPrintable(m), conf);
 	CHECK(m.isEmpty(), "unrelated speech rejected at medium sensitivity (got \"%s\" %.2f)", qPrintable(m), conf);
 	m = VoiceTrigger::testWav(yes, grammar, 1.01f, &conf, &err);
 	CHECK(m.isEmpty(), "confidence above any score rejects");
+
+	// the phrase inside other speech, and talk that only resembles it
+	struct Case {
+		const char *name;
+		const wchar_t *text;
+		bool expect;
+	} cases[] = {
+		{"after speech", L"oh my god did you see that, obs clip that", true},
+		{"before speech", L"obs clip that, that was insane", true},
+		{"mid sentence", L"wait wait obs clip that right now please", true},
+		{"spelled out", L"so yeah O B S clip that", true},
+		{"game chatter", L"go left, push them, I'm reloading, watch the flank", false},
+		{"similar words", L"oh this clip is fine, that was close", false},
+		{"other chatter", L"lol that was so bad, clip the replay later", false},
+		{"chatter 2", L"oh boy, slip back, cover me", false},
+	};
+	for (const Case &c : cases) {
+		const QString wav = dir + "/voice_case.wav";
+		if (!speakToWav(wav, c.text))
+			continue;
+		m = VoiceTrigger::testWav(wav, "obs clip that", med, &conf, &err);
+		printf("  %-14s -> \"%s\" conf=%.2f\n", c.name, qPrintable(m), conf);
+		CHECK(m.isEmpty() != c.expect, "%s: %s (got \"%s\" %.2f)", c.name, c.expect ? "recognized" : "rejected",
+		      qPrintable(m), conf);
+	}
 }
 
 static std::mutex g_hist_mtx;
@@ -126,7 +154,7 @@ static void lifecycleTests()
 	VoiceTrigger::start(on, onPhrase, onStatus);
 	CHECK(GetTickCount64() - t0 < 50, "start() returns immediately");
 	CHECK(VoiceTrigger::threadsAlive() == 1, "one thread while enabled");
-	const bool listening = waitFor(kExitMs, [] { return VoiceTrigger::statusText() == "Listening"; });
+	const bool listening = waitFor(kExitMs, [] { return VoiceTrigger::statusText().startsWith("Listening"); });
 	printf("  status while enabled: %s\n", qPrintable(VoiceTrigger::statusText()));
 	CHECK(listening || VoiceTrigger::statusText().startsWith("No microphone"), "reaches Listening (or reports no mic)");
 	QStringList h = takeHistory();
@@ -139,7 +167,7 @@ static void lifecycleTests()
 	VoiceTrigger::start(other, onPhrase, onStatus);
 	Sleep(300);
 	CHECK(VoiceTrigger::threadsAlive() == 1, "reconfigure reuses the thread (%d)", VoiceTrigger::threadsAlive());
-	waitFor(kExitMs, [] { return VoiceTrigger::statusText() == "Listening"; });
+	waitFor(kExitMs, [] { return VoiceTrigger::statusText().startsWith("Listening"); });
 
 	// the bug in Gemini's version: start() with enabled=false only set the status; the worker kept listening
 	takeHistory();
@@ -164,7 +192,8 @@ static void lifecycleTests()
 	CHECK(waitFor(kExitMs, [] { return VoiceTrigger::threadsAlive() == 0; }), "all toggled workers finish (%d alive)",
 	      VoiceTrigger::threadsAlive());
 	h = takeHistory();
-	CHECK(!h.contains("Listening"), "no stale worker ever reported Listening (%s)", qPrintable(h.join(",")));
+	CHECK(h.filter(QRegularExpression("^Listening")).isEmpty(), "no stale worker ever reported Listening (%s)",
+	      qPrintable(h.join(",")));
 	CHECK(VoiceTrigger::statusText() == "Off", "still Off after the stale workers finished");
 
 	// shutdown is bounded even while the worker is still opening the microphone
@@ -180,7 +209,7 @@ static void lifecycleTests()
 	// and fast once listening
 	waitFor(kExitMs, [] { return VoiceTrigger::threadsAlive() == 0; });
 	VoiceTrigger::start(on, onPhrase, onStatus);
-	waitFor(kExitMs, [] { return VoiceTrigger::statusText() == "Listening"; });
+	waitFor(kExitMs, [] { return VoiceTrigger::statusText().startsWith("Listening"); });
 	s0 = GetTickCount64();
 	VoiceTrigger::stop(true);
 	sd = GetTickCount64() - s0;
@@ -188,6 +217,29 @@ static void lifecycleTests()
 	CHECK(sd < 300, "shutdown while listening is fast (%llu ms)", sd);
 	CHECK(VoiceTrigger::threadsAlive() == 0, "thread finished within the shutdown wait");
 	CHECK(phrases == 0, "no phrase callbacks without speech");
+
+	// a chosen microphone, and one that is no longer connected
+	const QVector<VoiceTrigger::Microphone> mics = VoiceTrigger::microphones();
+	printf("  microphones: %d\n", (int)mics.size());
+	if (mics.isEmpty())
+		return;
+	VoiceTrigger::Options chosen = on;
+	chosen.mic_id = mics.first().id;
+	VoiceTrigger::start(chosen, onPhrase, onStatus);
+	waitFor(kExitMs, [] { return VoiceTrigger::statusText().startsWith("Listening"); });
+	QString st = VoiceTrigger::statusText();
+	printf("  chosen mic: %s\n", qPrintable(st));
+	CHECK(st == "Listening on " + mics.first().name, "listens on the chosen microphone (%s)", qPrintable(st));
+	VoiceTrigger::Options gone = on;
+	gone.mic_id = "HKEY_LOCAL_MACHINE\\no\\such\\microphone";
+	VoiceTrigger::start(gone, onPhrase, onStatus);
+	waitFor(kExitMs, [] { return VoiceTrigger::statusText().contains("not found"); });
+	st = VoiceTrigger::statusText();
+	printf("  missing mic: %s\n", qPrintable(st));
+	CHECK(st.startsWith("Listening") && st.contains("not found"), "falls back to the default microphone (%s)",
+	      qPrintable(st));
+	VoiceTrigger::stop(true);
+	CHECK(VoiceTrigger::threadsAlive() == 0, "thread finished after the microphone tests");
 }
 
 int main(int argc, char **argv)

@@ -187,6 +187,7 @@ private:
 	void registerHotkeys();
 	void syncHotkeyHook();
 	void applyVoiceSettings();
+	void onWindowsSessionEnd();
 	void onHotkey(int idx, const char *why = "hotkey");
 	QString clipName(int seconds) const;
 	static QString friendlyName(const QString &title, const QString &exe);

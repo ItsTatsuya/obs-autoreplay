@@ -3,6 +3,7 @@
 #include "overlay.hpp"
 #include "sound.hpp"
 #include "token_edit.hpp"
+#include "voice.hpp"
 #include <QAbstractButton>
 #include <QAbstractSpinBox>
 #include <QCheckBox>
@@ -1212,15 +1213,22 @@ void SettingsPage::buildVoice(QVBoxLayout *page)
 	chkVoice_ = new QCheckBox("Save replay by voice (offline, zero GPU)");
 	edtVoicePhrases_ = new QLineEdit;
 	edtVoicePhrases_->setPlaceholderText("obs clip that, save replay");
-	edtVoicePhrases_->setToolTip("Comma-separated trigger phrases recognized locally by Windows Speech Recognition.");
+	edtVoicePhrases_->setToolTip("Comma-separated phrases, recognized offline by Windows speech recognition. "
+				     "Phrases of three or more words trigger more reliably than short ones. "
+				     "To say a word as letters, write it in capitals (\"GG\"); \"obs\" is always "
+				     "said as O-B-S.");
 	cmbVoiceSens_ = new QComboBox;
 	cmbVoiceSens_->addItem("Low (fewer misses)", "low");
 	cmbVoiceSens_->addItem("Medium (balanced)", "medium");
 	cmbVoiceSens_->addItem("High (fewer false triggers)", "high");
+	cmbVoiceMic_ = new QComboBox;
+	cmbVoiceMic_->setToolTip("The microphone the voice trigger listens on. It is separate from OBS's own audio "
+				 "sources.");
 	spnVoiceCooldown_ = newSpin(1, 30, 1, " s");
-	lblVoiceStatus_ = mutedLabel("Off");
+	lblVoiceStatus_ = mutedLabel("Off", true);
 	addRow(f, chkVoice_);
 	addRow(f, "Phrases:", edtVoicePhrases_);
+	addRow(f, "Microphone:", cmbVoiceMic_);
 	addRow(f, "Sensitivity:", cmbVoiceSens_);
 	addRow(f, "Cooldown:", spnVoiceCooldown_);
 	addRow(f, "Status:", lblVoiceStatus_);
@@ -1237,6 +1245,10 @@ void SettingsPage::buildAdvanced(QVBoxLayout *page)
 	cmbPriority_->setItemData(2, "High can take CPU time away from your game.", Qt::ToolTipRole);
 	cmbPriority_->setToolTip("High can take CPU time away from your game.");
 	chkSwitch_ = new QCheckBox("Switch to the AutoReplay scene on startup");
+	chkCleanShutdown_ = new QCheckBox("When Windows shuts down, finish recordings and skip OBS's safe mode prompt");
+	chkCleanShutdown_->setToolTip("Windows ends OBS before it can close normally, so OBS reports a crash and offers "
+				      "safe mode on the next start. With this on, AutoReplay saves any recording in "
+				      "progress and tells OBS the shutdown was clean. Real crashes are still reported.");
 
 	auto *wEx = new QWidget;
 	auto *vEx = new QVBoxLayout(wEx);
@@ -1280,6 +1292,7 @@ void SettingsPage::buildAdvanced(QVBoxLayout *page)
 	lblPerf_ = mutedLabel("-");
 	addRow(f, "Process priority:", cmbPriority_);
 	addRow(f, chkSwitch_);
+	addRow(f, chkCleanShutdown_);
 	addRow(f, "Excluded apps:", wEx);
 	addRow(f, "Performance:", lblPerf_);
 }
@@ -1419,6 +1432,7 @@ void SettingsPage::updateVisibility()
 	if (edtVoicePhrases_) {
 		showRow(edtVoicePhrases_, voiceOn);
 		showRow(cmbVoiceSens_, voiceOn);
+		showRow(cmbVoiceMic_, voiceOn);
 		showRow(spnVoiceCooldown_, voiceOn);
 		showRow(lblVoiceStatus_, true);
 	}
@@ -1469,6 +1483,7 @@ void SettingsPage::reloadFromConfig()
 	chkStopExit_->setChecked(cfg.stop_on_game_exit);
 	spnGrace_->setValue(cfg.stop_grace_sec);
 	chkSwitch_->setChecked(cfg.switch_scene);
+	chkCleanShutdown_->setChecked(cfg.clean_windows_shutdown);
 
 	cmbMonitor_->clear();
 	if (monitorChoices_.isEmpty()) // enumerated once per page (the page is rebuilt each time OBS Settings opens)
@@ -1527,6 +1542,13 @@ void SettingsPage::reloadFromConfig()
 	chkVoice_->setChecked(cfg.voice_enabled);
 	edtVoicePhrases_->setText(cfg.voice_phrases);
 	selectCombo(cmbVoiceSens_, cfg.voice_sensitivity);
+	cmbVoiceMic_->clear();
+	cmbVoiceMic_->addItem("Windows default microphone", QString());
+	for (const VoiceTrigger::Microphone &m : VoiceTrigger::microphones())
+		cmbVoiceMic_->addItem(m.name, m.id);
+	if (!cfg.voice_mic.isEmpty() && cmbVoiceMic_->findData(cfg.voice_mic) < 0) // unplugged: keep the choice
+		cmbVoiceMic_->addItem("Selected microphone (not connected)", cfg.voice_mic);
+	selectCombo(cmbVoiceMic_, cfg.voice_mic);
 	spnVoiceCooldown_->setValue(cfg.voice_cooldown_sec);
 	selectCombo(cmbPriority_, cfg.process_priority);
 	spnSeconds_->setValue(cfg.replay_seconds);
@@ -1554,6 +1576,7 @@ Config SettingsPage::collect() const
 	c.stop_on_game_exit = chkStopExit_->isChecked();
 	c.stop_grace_sec = spnGrace_->value();
 	c.switch_scene = chkSwitch_->isChecked();
+	c.clean_windows_shutdown = chkCleanShutdown_->isChecked();
 	if (cmbMonitor_->count() > 0)
 		c.monitor_id = cmbMonitor_->currentData().toString();
 	c.output_dir = edtDir_->text().trimmed().isEmpty() ? Config::defaultOutputDir() : edtDir_->text().trimmed();
@@ -1583,6 +1606,7 @@ Config SettingsPage::collect() const
 	c.voice_phrases = edtVoicePhrases_->text().trimmed().isEmpty() ? QStringLiteral("obs clip that")
 								       : edtVoicePhrases_->text().trimmed();
 	c.voice_sensitivity = cmbVoiceSens_->currentData().toString();
+	c.voice_mic = cmbVoiceMic_->currentData().toString();
 	c.voice_cooldown_sec = spnVoiceCooldown_->value();
 	c.process_priority = cmbPriority_->currentData().toString();
 	c.replay_seconds = spnSeconds_->value();

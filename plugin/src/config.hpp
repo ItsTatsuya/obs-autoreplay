@@ -55,6 +55,7 @@ struct Config {
 	QString name_file = "{game} {YYYY}.{MM}.{DD} - {HH}.{mm}.{ss}"; // naming pattern of the file name
 	// system
 	QString process_priority = "above_normal"; // normal | above_normal | high
+	bool clean_windows_shutdown = true; // finish recordings and skip OBS's safe-mode prompt after a Windows shutdown
 	// notifications
 	bool overlay_enabled = true;
 	int overlay_corner = 1; // 0 TL, 1 TR, 2 BL, 3 BR
@@ -63,6 +64,7 @@ struct Config {
 	QString voice_phrases = "obs clip that";
 	QString voice_sensitivity = "medium"; // low | medium | high
 	int voice_cooldown_sec = 3;
+	QString voice_mic; // SAPI audio input token id; empty = Windows default recording device
 
 	static QString defaultExcluded();
 	static QString defaultOutputDir();

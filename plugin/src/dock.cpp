@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "dock.hpp"
 #include "controller.hpp"
+#include <QLabel>
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -65,12 +66,16 @@ ReplayDock::ReplayDock(QWidget *parent) : QWidget(parent)
 	record_ = makeButton(this);
 	shot_ = makeButton(this);
 	shot_->setText("Screenshot");
+	voice_ = new QLabel(this);
+	voice_->setWordWrap(true);
+	voice_->setVisible(false);
 
 	auto *root = new QVBoxLayout(this);
 	root->setContentsMargins(6, 6, 6, 6);
 	root->setSpacing(6);
 	for (QPushButton *b : {toggle_, save_, quick_, record_, shot_})
 		root->addWidget(b);
+	root->addWidget(voice_);
 	root->addStretch(1);
 
 	connect(toggle_, &QPushButton::clicked, this, [] { Controller::get().toggleBuffer("dock"); });
@@ -130,5 +135,24 @@ void ReplayDock::refresh()
 	setStyleIfChanged(record_, recOn ? kStopStyle : "");
 	setTipIfChanged(record_, withHotkey("Start or stop a full recording", 2));
 	setTipIfChanged(shot_, withHotkey("Take a screenshot", 4));
+
+	// voice trigger: say plainly when it is not listening yet (opening the microphone can take ~20 s)
+	if (voice_->isVisible() != cfg.voice_enabled)
+		voice_->setVisible(cfg.voice_enabled);
+	if (cfg.voice_enabled) {
+		const QString vs = c.voiceStatus();
+		const bool listening = vs.startsWith("Listening");
+		QString text;
+		if (listening)
+			text = QStringLiteral("Voice trigger: listening");
+		else if (vs.startsWith("Starting"))
+			text = QString::fromUtf8("Voice trigger: starting… (not listening yet)");
+		else
+			text = QStringLiteral("Voice trigger: %1").arg(vs.isEmpty() ? vs : vs.left(1).toLower() + vs.mid(1));
+		if (voice_->text() != text)
+			voice_->setText(text);
+		setTipIfChanged(voice_, vs);
+		setStyleIfChanged(voice_, listening ? "" : "color: #f79009;");
+	}
 
 }

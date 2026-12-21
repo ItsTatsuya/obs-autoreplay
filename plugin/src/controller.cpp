@@ -5,6 +5,7 @@
 #include "dock.hpp"
 #include "hotkey_hook.hpp"
 #include "voice.hpp"
+#include "session_end.hpp"
 #include "quality_map.hpp"
 #include <cmath>
 #include <QDateTime>
@@ -429,6 +430,12 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 		applySystemSettings();
 		registerHotkeys();
 		applyVoiceSettings();
+		SessionEnd::start(
+			[] {
+				Controller &c = Controller::get();
+				return c.config().clean_windows_shutdown && (c.recordingOn() || obs_frontend_recording_active());
+			},
+			[] { Controller::get().onWindowsSessionEnd(); });
 		setup();
 		if (!injector_)
 			injector_ = new SettingsInjector;
@@ -453,6 +460,33 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 	}
 }
 
+// Windows is shutting down / restarting / signing out and will end OBS without a normal exit: finish the
+// recordings now, and clear OBS's run marker so the next start does not offer safe mode.
+void Controller::onWindowsSessionEnd()
+{
+	if (shut_ || !cfg_.clean_windows_shutdown)
+		return;
+	ar_log("Windows is shutting down: finishing recordings");
+	persist();
+	obs_output_t *own = recordingOn() ? slots_[S_REC].out : nullptr;
+	if (own)
+		obs_output_stop(own);
+	obs_output_t *obsRec = obs_frontend_recording_active() ? obs_frontend_get_recording_output() : nullptr;
+	if (obsRec)
+		obs_frontend_recording_stop();
+	// Windows lists OBS as "Finishing the recording" meanwhile; the user can still choose to shut down anyway
+	const ULONGLONG deadline = GetTickCount64() + 15000;
+	while (GetTickCount64() < deadline &&
+	       ((own && obs_output_active(own)) || (obsRec && obs_output_active(obsRec))))
+		Sleep(50);
+	const bool done = !(own && obs_output_active(own)) && !(obsRec && obs_output_active(obsRec));
+	if (obsRec)
+		obs_output_release(obsRec);
+	const int markers = SessionEnd::clearRunMarkers();
+	ar_log("Windows shutdown: recordings %s; cleared %d OBS run marker(s)", done ? "finished" : "still finishing",
+	       markers);
+}
+
 void Controller::shutdown()
 {
 	if (shut_)
@@ -466,6 +500,7 @@ void Controller::shutdown()
 		dock_ = nullptr;
 	}
 	ar_log("shutdown");
+	SessionEnd::stop();
 	grace_timer_.stop();
 	HotkeyHook::stop();
 	for (int i = 0; i < S_COUNT; i++)
@@ -613,9 +648,12 @@ void Controller::applyVoiceSettings()
 	VoiceTrigger::Options opts;
 	opts.enabled = cfg_.voice_enabled;
 	opts.phrases = cfg_.voice_phrases;
-	opts.min_confidence = cfg_.voice_sensitivity == "low"    ? 0.50f
-			      : cfg_.voice_sensitivity == "high" ? 0.80f
-								 : 0.65f;
+	// real "obs clip that" attempts score about 0.55-0.8 (TTS ~0.9); talk that only resembles it is mostly
+	// rejected by the engine itself
+	opts.min_confidence = cfg_.voice_sensitivity == "low"    ? 0.40f
+			      : cfg_.voice_sensitivity == "high" ? 0.65f
+								 : 0.50f;
+	opts.mic_id = cfg_.voice_mic;
 	opts.cooldown_sec = qBound(1, cfg_.voice_cooldown_sec, 30);
 	if (!loaded_ || shut_)
 		return;
@@ -635,6 +673,11 @@ void Controller::applyVoiceSettings()
 			post_ui([status] {
 				ar_log("voice trigger status: %s", U8(status));
 				Controller::get().notifyStatus();
+			});
+		},
+		[](const QString &phrase, float conf, const QString &why) {
+			post_ui([phrase, conf, why] {
+				ar_log("voice trigger heard \"%s\" (conf=%.2f) but did not save: %s", U8(phrase), conf, U8(why));
 			});
 		});
 }
@@ -2216,7 +2259,8 @@ void Controller::applyConfig(const Config &c)
 	applySystemSettings();
 	// only touch the recognizer when its own options change (rebuilding it drops audio for a moment)
 	if (c.voice_enabled != old.voice_enabled || c.voice_phrases != old.voice_phrases ||
-	    c.voice_sensitivity != old.voice_sensitivity || c.voice_cooldown_sec != old.voice_cooldown_sec)
+	    c.voice_sensitivity != old.voice_sensitivity || c.voice_cooldown_sec != old.voice_cooldown_sec ||
+	    c.voice_mic != old.voice_mic)
 		applyVoiceSettings();
 	if (desk_src_ && !c.monitor_id.isEmpty() && c.monitor_id != old.monitor_id)
 		ensureMonitor();

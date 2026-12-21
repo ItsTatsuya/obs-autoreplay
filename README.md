@@ -100,13 +100,13 @@ The main page shows what most people need. Everything technical sits under **Adv
 | **Output folder** | Where clips, recordings and screenshots go. |
 | **Naming** | A preset (*Game and date*, *One folder per game*, *Folder per month, then per game*, *Same as OBS*) that fills in **Subfolder** and **File name**. Both fields mix normal text with tokens (game, replay/clip, date and time parts, FPS, resolution, clip length): click an **Insert** button or drag it into a field, click a token in a field to change its case, or hover it and press the red **×** to remove it. Press **Add subfolder** to go one folder deeper (up to four levels, each in its own **Subfolder** row). **Saves as** shows an example path. |
 | **Quality** | *Balanced*, *High*, *Ultra* or *Custom*. Custom shows rate control (CQP or VBR), quality or bitrates, and the NVENC preset. The quality value is on the H.264 scale; with NVENC HEVC or AV1 it is converted so that the same value gives about the same picture quality. |
-| **Voice trigger** | Saves a replay when you say one of your phrases (default "obs clip that"). Uses Windows' offline speech recognition and your default microphone; nothing is sent anywhere. Sensitivity and a cooldown between saves can be set. |
+| **Voice trigger** | Saves a replay when you say one of your phrases (default "obs clip that"). Uses Windows' offline speech recognition; nothing is sent anywhere. The phrase is picked up even mid-sentence, and "obs" (or any word written in capitals, like "GG") is listened for as letters. You can choose the microphone, the sensitivity and a cooldown between saves. The dock shows whether it is listening yet, and the OBS log notes each phrase it heard but did not act on, and why. |
 | **Notifications** | Pop-up on/off and its screen corner; sound (*Chime*, *Pop*, *Windows sound* or *Off*) and volume; a button to try it out. |
 | **Hotkeys** | See [Hotkeys](#hotkeys). |
 | *Advanced:* **Encoding** | Encoder, output resolution, a button that sets OBS's canvas to your monitor's resolution, and the memory limit for the buffer. |
 | *Advanced:* **Audio** | Audio bitrate, the number of tracks and their names. |
 | *Advanced:* **Audio inputs** | Which sources are recorded, and on which tracks. |
-| *Advanced:* **Other** | OBS process priority (*High* can take CPU time away from your game; *Normal* leaves OBS's own setting alone), whether to switch to the AutoReplay scene on startup, apps that never count as a game (browsers, Discord, video players, … are listed by default), and live performance numbers. |
+| *Advanced:* **Other** | OBS process priority (*High* can take CPU time away from your game; *Normal* leaves OBS's own setting alone), whether to switch to the AutoReplay scene on startup, whether to finish recordings and skip OBS's safe mode prompt when Windows shuts down (on by default: Windows ends OBS before it can close normally, which OBS otherwise reports as a crash), apps that never count as a game (browsers, Discord, video players, … are listed by default), and live performance numbers. |
 
 ## Files
 

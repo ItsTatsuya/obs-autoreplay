@@ -157,6 +157,7 @@ private:
 	QHash<QString, NameValueList> choiceCache_;
 	// notifications / hotkeys / advanced
 	QCheckBox *chkOverlay_, *chkSwitch_;
+	QCheckBox *chkCleanShutdown_ = nullptr;
 	QComboBox *cmbCorner_, *cmbPriority_, *cmbSound_;
 	QSlider *sldVolume_ = nullptr;
 	QLabel *lblVolume_ = nullptr;
@@ -169,6 +170,7 @@ private:
 	QCheckBox *chkVoice_ = nullptr;
 	QLineEdit *edtVoicePhrases_ = nullptr;
 	QComboBox *cmbVoiceSens_ = nullptr;
+	QComboBox *cmbVoiceMic_ = nullptr;
 	QSpinBox *spnVoiceCooldown_ = nullptr;
 	QLabel *lblVoiceStatus_ = nullptr;
 	QToolButton *btnAdvanced_ = nullptr;
