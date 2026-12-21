@@ -64,6 +64,7 @@ private:
 	void buildInputs(QVBoxLayout *page);
 	void buildNotifications(QVBoxLayout *page);
 	void buildHotkeys(QVBoxLayout *page);
+	void buildVoice(QVBoxLayout *page);
 	void buildAdvanced(QVBoxLayout *page);
 	void onHotkeyCaptured(int idx, const HotkeyCombo &c);
 	void hookDirty(QWidget *root);
@@ -74,7 +75,6 @@ private:
 	void markDirty();
 	void recheckDirty();
 	bool differsFromLoaded() const;
-	static QString configSnapshot(const Config &c);
 	void setDirty(bool d);
 	void updateVisibility();
 	void updateQualityLabel();
@@ -116,7 +116,9 @@ private:
 	QDateTime exampleTime_;  // time shown in the naming preview; fixed since the page was loaded / shown
 	QString mutedColor_;     // muted label color last applied
 	QList<QPair<QString, QString>> monitorChoices_;
-	QString baseline_;       // configSnapshot(collect()) right after the last load
+	Config baseline_;        // collect() right after the last load (O(1) struct equality)
+	Controller::PerfSnap lastPerf_;
+	bool lastPerfValid_ = false;
 	bool customForced_ = false;
 
 	// status
@@ -164,6 +166,11 @@ private:
 	QWidget *hkRow_[HK] = {};
 	HotkeyCombo hkLoaded_[HK];
 	QLabel *lblHkNote_ = nullptr;
+	QCheckBox *chkVoice_ = nullptr;
+	QLineEdit *edtVoicePhrases_ = nullptr;
+	QComboBox *cmbVoiceSens_ = nullptr;
+	QSpinBox *spnVoiceCooldown_ = nullptr;
+	QLabel *lblVoiceStatus_ = nullptr;
 	QToolButton *btnAdvanced_ = nullptr;
 	QWidget *advanced_ = nullptr;
 	bool multiMonitor_ = false;

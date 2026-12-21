@@ -57,4 +57,8 @@ struct Result {
 };
 Result expand(const QString &folderPattern, const QString &filePattern, const NameContext &ctx);
 
+// The {game} value for a hooked window: its title (or exe without .exe) made safe for a file name, max 60
+// characters; "Game" when nothing usable is left.
+QString gameName(const QString &title, const QString &exe);
+
 } // namespace Naming

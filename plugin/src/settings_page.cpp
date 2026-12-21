@@ -293,7 +293,10 @@ private:
 			prev_[vk] = !skipVk(vk) && isDown(vk);
 		st_ = St::Capturing;
 		clock_.start();
-		Controller::get().setHotkeysSuspended(true);
+		if (!suspended_) { // start() can run again while Draining; hold exactly one suspension per edit
+			suspended_ = true;
+			Controller::get().setHotkeysSuspended(true);
+		}
 		setStyleSheet("QLineEdit { border: 1px solid palette(highlight); }");
 		setText(QString::fromUtf8("Press keys…"));
 		poll_.start();
@@ -313,7 +316,10 @@ private:
 		poll_.stop();
 		st_ = St::Idle;
 		setStyleSheet(QString());
-		Controller::get().setHotkeysSuspended(false);
+		if (suspended_) {
+			suspended_ = false;
+			Controller::get().setHotkeysSuspended(false);
+		}
 	}
 	void showCombo() { setText(Controller::comboText(combo_)); }
 
@@ -375,6 +381,7 @@ private:
 
 	HotkeyCombo combo_;
 	St st_ = St::Idle;
+	bool suspended_ = false; // this edit holds one Controller::setHotkeysSuspended(true)
 	bool prev_[256] = {};
 	QTimer poll_;
 	QElapsedTimer clock_;
@@ -487,6 +494,7 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent)
 	buildVideo(lay, adv);
 	buildNotifications(lay);
 	buildHotkeys(lay);
+	buildVoice(lay);
 	buildAudio(adv);
 	buildInputs(adv);
 	buildAdvanced(adv);
@@ -896,16 +904,24 @@ void SettingsPage::updateNamingPreview()
 	if (lblSaves_->text() != html)
 		lblSaves_->setText(html);
 
-	auto badLiterals = [](const QString &pat) {
-		for (const Naming::Part &p : Naming::parse(pat))
+	auto badLiterals = [](const QList<Naming::Part> &parts) {
+		for (const Naming::Part &p : parts)
 			if (!p.token && Naming::hasInvalidChars(p.text, true))
 				return true;
 		return false;
 	};
+	const QList<Naming::Part> fpParts = Naming::parse(fp);
+	const QList<Naming::Part> npParts = Naming::parse(np);
+	bool hasSs = false;
+	for (const Naming::Part &p : npParts)
+		if (p.token && p.key == QLatin1String("ss")) {
+			hasSs = true;
+			break;
+		}
 	QStringList w;
-	if (badLiterals(fp) || badLiterals(np))
+	if (badLiterals(fpParts) || badLiterals(npParts))
 		w << "These characters can't be used in Windows names and will become _ :  < > : \" / | ? *";
-	if (!Naming::usesToken(np, "ss"))
+	if (!hasSs)
 		w << "Without Second, clips saved in the same minute get (2), (3)... added to the end.";
 	for (QString &t : w)
 		t = QString::fromUtf8("\u26A0 ") + t;
@@ -1005,7 +1021,7 @@ void SettingsPage::buildVideo(QVBoxLayout *page, QVBoxLayout *adv)
 		}
 		customForced_ = false;
 		int q = p == "balanced" ? 23 : p == "high" ? 20 : 16;
-		QString nv = p == "balanced" ? "p4" : p == "high" ? "p5" : "p6";
+		QString nv = p == "balanced" ? "p3" : "p4";
 		cmbRate_->setCurrentIndex(cmbRate_->findData("cqp"));
 		sldQuality_->setValue(q);
 		selectCombo(cmbNvPreset_, nv);
@@ -1190,6 +1206,27 @@ void SettingsPage::onHotkeyCaptured(int idx, const HotkeyCombo &c)
 	markDirty();
 }
 
+void SettingsPage::buildVoice(QVBoxLayout *page)
+{
+	QFormLayout *f = addForm(addGroup(page, "Voice Trigger"));
+	chkVoice_ = new QCheckBox("Save replay by voice (offline, zero GPU)");
+	edtVoicePhrases_ = new QLineEdit;
+	edtVoicePhrases_->setPlaceholderText("obs clip that, save replay");
+	edtVoicePhrases_->setToolTip("Comma-separated trigger phrases recognized locally by Windows Speech Recognition.");
+	cmbVoiceSens_ = new QComboBox;
+	cmbVoiceSens_->addItem("Low (fewer misses)", "low");
+	cmbVoiceSens_->addItem("Medium (balanced)", "medium");
+	cmbVoiceSens_->addItem("High (fewer false triggers)", "high");
+	spnVoiceCooldown_ = newSpin(1, 30, 1, " s");
+	lblVoiceStatus_ = mutedLabel("Off");
+	addRow(f, chkVoice_);
+	addRow(f, "Phrases:", edtVoicePhrases_);
+	addRow(f, "Sensitivity:", cmbVoiceSens_);
+	addRow(f, "Cooldown:", spnVoiceCooldown_);
+	addRow(f, "Status:", lblVoiceStatus_);
+	connect(chkVoice_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
+}
+
 void SettingsPage::buildAdvanced(QVBoxLayout *page)
 {
 	QFormLayout *f = addForm(addGroup(page, "Other"));
@@ -1300,21 +1337,12 @@ bool SettingsPage::dirty()
 	return dirty_;
 }
 
-QString SettingsPage::configSnapshot(const Config &c)
-{
-	obs_data_t *d = obs_data_create();
-	storeConfig(c, d);
-	QString s = QString::fromUtf8(obs_data_get_json(d));
-	obs_data_release(d);
-	return s;
-}
-
 bool SettingsPage::differsFromLoaded() const
 {
 	for (int i = 0; i < HK; i++) // hotkeys live outside Config
 		if (hkEdit_[i]->combo() != hkLoaded_[i])
 			return true;
-	return configSnapshot(collect()) != baseline_;
+	return collect() != baseline_;
 }
 
 void SettingsPage::setDirty(bool d)
@@ -1387,6 +1415,13 @@ void SettingsPage::updateVisibility()
 	const QString snd = cmbSound_->currentData().toString();
 	showRow(wVolume_, snd == "chime" || snd == "pop");
 	showRow(hkRow_[HK_QUICK], chkQuick_->isChecked());
+	const bool voiceOn = chkVoice_ && chkVoice_->isChecked();
+	if (edtVoicePhrases_) {
+		showRow(edtVoicePhrases_, voiceOn);
+		showRow(cmbVoiceSens_, voiceOn);
+		showRow(spnVoiceCooldown_, voiceOn);
+		showRow(lblVoiceStatus_, true);
+	}
 
 	bool custom = cmbPreset_->currentData().toString() == "custom";
 	bool vbr = cmbRate_->currentData().toString() == "vbr";
@@ -1404,11 +1439,11 @@ void SettingsPage::syncPresetCombo()
 	if (!customForced_ && cmbRate_->currentData().toString() == "cqp") {
 		int q = sldQuality_->value();
 		QString nv = cmbNvPreset_->currentData().toString();
-		if (q == 23 && nv == "p4")
+		if (q == 23 && nv == "p3")
 			key = "balanced";
-		else if (q == 20 && nv == "p5")
+		else if (q == 20 && nv == "p4")
 			key = "high";
-		else if (q == 16 && nv == "p6")
+		else if (q == 16 && nv == "p4")
 			key = "ultra";
 	}
 	int i = cmbPreset_->findData(key);
@@ -1489,6 +1524,10 @@ void SettingsPage::reloadFromConfig()
 		if (ci >= 0)
 			cmbCorner_->setCurrentIndex(ci);
 	}
+	chkVoice_->setChecked(cfg.voice_enabled);
+	edtVoicePhrases_->setText(cfg.voice_phrases);
+	selectCombo(cmbVoiceSens_, cfg.voice_sensitivity);
+	spnVoiceCooldown_->setValue(cfg.voice_cooldown_sec);
 	selectCombo(cmbPriority_, cfg.process_priority);
 	spnSeconds_->setValue(cfg.replay_seconds);
 	spnMb_->setValue(cfg.replay_max_mb);
@@ -1501,7 +1540,7 @@ void SettingsPage::reloadFromConfig()
 	updateVisibility();
 	loading_ = false;
 	recheck_ = false;
-	baseline_ = configSnapshot(collect()); // collect() normalises a few values, so compare against it, not the config
+	baseline_ = collect(); // collect() normalises a few values, so compare against it, not the config
 	setDirty(false);
 	refreshStatus();
 }
@@ -1540,6 +1579,11 @@ Config SettingsPage::collect() const
 	c.audio_inputs = collectInputs();
 	c.overlay_enabled = chkOverlay_->isChecked();
 	c.overlay_corner = cmbCorner_->currentData().toInt();
+	c.voice_enabled = chkVoice_->isChecked();
+	c.voice_phrases = edtVoicePhrases_->text().trimmed().isEmpty() ? QStringLiteral("obs clip that")
+								       : edtVoicePhrases_->text().trimmed();
+	c.voice_sensitivity = cmbVoiceSens_->currentData().toString();
+	c.voice_cooldown_sec = spnVoiceCooldown_->value();
 	c.process_priority = cmbPriority_->currentData().toString();
 	c.replay_seconds = spnSeconds_->value();
 	c.replay_max_mb = spnMb_->value();
@@ -1569,9 +1613,7 @@ void SettingsPage::refreshStatus(bool fromTick)
 	QString txt, col;
 	switch (c.state()) {
 	case Controller::State::Active:
-		txt = "Instant Replay ON";
-		if (c.stateText().contains("quick", Qt::CaseInsensitive))
-			txt += " + quick clip";
+		txt = c.quickOn() ? QStringLiteral("Instant Replay ON + quick clip") : QStringLiteral("Instant Replay ON");
 		col = kGreen;
 		break;
 	case Controller::State::Starting:
@@ -1587,11 +1629,12 @@ void SettingsPage::refreshStatus(bool fromTick)
 		col = kAmber;
 		break;
 	default:
-		txt = "Instant Replay OFF";
+		txt = QStringLiteral("Instant Replay OFF");
 		col = kGrey;
 		break;
 	}
-	lblState_->setText(txt);
+	if (lblState_->text() != txt)
+		lblState_->setText(txt);
 	if (col != dotColor_) {
 		dotColor_ = col;
 		lblDot_->setStyleSheet(QString("background: %1; border-radius: 5px;").arg(col));
@@ -1611,15 +1654,21 @@ void SettingsPage::refreshStatus(bool fromTick)
 		}
 		chip = QString::fromUtf8("● REC %1").arg(t);
 	}
-	lblRec_->setText(chip);
-	lblRec_->setVisible(!chip.isEmpty());
+	if (lblRec_->text() != chip)
+		lblRec_->setText(chip);
+	if (lblRec_->isVisible() != !chip.isEmpty())
+		lblRec_->setVisible(!chip.isEmpty());
 
-	lblGame_->setText(QString::fromUtf8("· Capturing: ") + c.currentGameName());
-	QString clip = c.lastClip();
-	lblClip_->setVisible(!clip.isEmpty());
-	if (!clip.isEmpty())
+	const QString gameTxt = QString::fromUtf8("· Capturing: ") + c.currentGameName();
+	if (lblGame_->text() != gameTxt)
+		lblGame_->setText(gameTxt);
+	const QString clip = c.lastClip();
+	if (lblClip_->isVisible() != !clip.isEmpty())
+		lblClip_->setVisible(!clip.isEmpty());
+	if (!clip.isEmpty() && lblClip_->toolTip() != clip) {
 		lblClip_->setText(QString("Last clip: <a href=\"clip\">%1</a>").arg(QFileInfo(clip).fileName().toHtmlEscaped()));
-	lblClip_->setToolTip(clip);
+		lblClip_->setToolTip(clip);
+	}
 	const QString encTip = "Encoder: " + c.encoderName();
 	if (statusBox_->toolTip() != encTip)
 		statusBox_->setToolTip(encTip);
@@ -1630,11 +1679,22 @@ void SettingsPage::refreshStatus(bool fromTick)
 			pend = pend.isEmpty() ? n : pend + QChar('\n') + n;
 	if (lblPending_->text() != pend)
 		lblPending_->setText(pend);
-	lblPending_->setVisible(!pend.isEmpty());
+	if (lblPending_->isVisible() != !pend.isEmpty())
+		lblPending_->setVisible(!pend.isEmpty());
+	if (lblVoiceStatus_) {
+		const QString vs = c.voiceStatus();
+		if (lblVoiceStatus_->text() != vs)
+			lblVoiceStatus_->setText(vs);
+	}
 
 	if (!fromTick) // the game name may have changed; the 1 s tick cannot change anything the preview shows
 		updateNamingPreview();
-	lblPerf_->setText(c.perfLines().join(QString::fromUtf8("   ·   ")));
+	const Controller::PerfSnap snap = c.perfSnapshot();
+	if (!lastPerfValid_ || snap != lastPerf_) {
+		lastPerf_ = snap;
+		lastPerfValid_ = true;
+		lblPerf_->setText(c.perfLines(snap).join(QString::fromUtf8("   ·   ")));
+	}
 }
 
 void SettingsPage::showEvent(QShowEvent *e)

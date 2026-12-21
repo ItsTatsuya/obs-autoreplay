@@ -6,6 +6,7 @@
 #include <QTimer>
 #include <QList>
 #include <QPair>
+#include <QSet>
 #include <QStringList>
 #include <memory>
 #include <ctime>
@@ -40,6 +41,7 @@ public:
 	// state of the main instant replay (RestartPending while it stops for a restart)
 	State state() const;
 	bool outputOn() const { return slotOn(S_MAIN); }
+	bool quickOn() const { return slots_[S_MAIN].st == State::Active && cfg_.quick_enabled && slots_[S_QUICK].st == State::Active; }
 	void toggleBuffer(const char *why);
 	void saveReplay(const char *why);
 	void saveQuick(const char *why);
@@ -54,7 +56,16 @@ public:
 	QString pendingNotice() const;
 	QString sceneNotice() const; // own-scenes mode: warning when no Game Capture source is found
 	QString encoderNotice() const; // warning when the chosen encoder is missing and another one is used
+	QString voiceStatus() const;
+	struct PerfSnap {
+		uint64_t lagged = 0, total = 0, skipped = 0, vtotal = 0;
+		uint64_t dropped = 0, ototal = 0;
+		bool hasVideo = false, hasOut = false;
+		bool operator==(const PerfSnap &) const = default;
+	};
+	PerfSnap perfSnapshot() const;
 	QStringList perfLines() const;
+	QStringList perfLines(const PerfSnap &s) const; // formats a snapshot without reading the counters again
 	QString currentGameName() const;
 	Naming::NameContext previewNameContext(const QString &scale) const; // example values for the naming preview; scale = output scale to show
 	QString encoderName() const;
@@ -69,7 +80,7 @@ public:
 	void hotkeysMayHaveChanged(); // e.g. OBS's own Hotkeys page was edited: refresh the cached texts and the dock
 	QString hotkeyText(int idx) const;                    // comboText(hotkeyCombo(idx)), cached until a hotkey changes
 	static HotkeyCombo comboFromVirtualKey(int vk, bool ctrl, bool alt, bool shift, bool win);
-	void setHotkeysSuspended(bool s) { hk_suspended_ = s; } // while the settings page captures a combo
+	void setHotkeysSuspended(bool s); // depth-counted while the settings page captures a combo
 
 	// returns an error message for the user, or empty on success / deferred
 	QString setCanvasToMonitor(int fps);
@@ -87,7 +98,7 @@ public:
 private:
 	struct Hooked {
 		bool on = false;
-		QString exe, title;
+		QString exe, exe_lower, title, friendly;
 	};
 
 	enum Slot { S_MAIN = 0, S_QUICK = 1, S_REC = 2, S_COUNT = 3 };
@@ -141,8 +152,9 @@ private:
 
 	// trigger / game logic
 	bool isExcluded(const QString &exe) const;
-	const QStringList &excludedList() const;
-	bool gameActive() const { return hooked_.on && !isExcluded(hooked_.exe); }
+	bool isExcludedLower(const QString &exeLower) const;
+	const QSet<QString> &excludedSet() const;
+	bool gameActive() const { return hooked_.on && !isExcludedLower(hooked_.exe_lower); }
 	QString effectiveTrigger() const;
 	void applyVisibility(const QString &reason);
 	void applyTrigger(const QString &reason, bool settingsChanged);
@@ -173,7 +185,9 @@ private:
 	static void outStopCb(void *data, calldata_t *cd);
 	static void outSavedCb(void *data, calldata_t *cd);
 	void registerHotkeys();
-	void onHotkey(int idx);
+	void syncHotkeyHook();
+	void applyVoiceSettings();
+	void onHotkey(int idx, const char *why = "hotkey");
 	QString clipName(int seconds) const;
 	static QString friendlyName(const QString &title, const QString &exe);
 
@@ -195,7 +209,7 @@ private:
 	};
 	QList<AuxSrc> aux_; // plugin-owned audio sources on output channels >= AUX_FIRST_CHANNEL
 	QString active_encoder_;
-	mutable QStringList excluded_; // cfg_.excluded split, for the configured string excluded_for_
+	mutable QSet<QString> excluded_set_; // cfg_.excluded split & lowercased, for excluded_for_
 	mutable QString excluded_for_;
 	mutable QString eff_encoder_, eff_for_; // effectiveEncoder() result for the configured encoder eff_for_
 	uint32_t prio_applied_ = 0; // process priority class the plugin last set; 0 = never changed it
@@ -227,7 +241,8 @@ private:
 				    OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
 	obs_data_t *saved_hotkeys_ = nullptr; // loaded config root, released once registerHotkeys read the bindings
 	bool hotkeys_registered_ = false;
-	bool hk_suspended_ = false;
+	int hk_suspend_depth_ = 0;
+	qint64 hk_last_ms_[5] = {}; // dedupe between OBS's polling hotkey thread and the LL keyboard hook
 	mutable QString hk_text_[5];
 	mutable bool hk_text_valid_[5] = {};
 	QPointer<SettingsPage> page_;

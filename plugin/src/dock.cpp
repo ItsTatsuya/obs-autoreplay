@@ -36,6 +36,24 @@ void setStyleIfChanged(QWidget *w, const QString &style)
 		w->setStyleSheet(style);
 }
 
+void setTextIfChanged(QPushButton *b, const QString &text)
+{
+	if (b->text() != text)
+		b->setText(text);
+}
+
+void setTipIfChanged(QWidget *w, const QString &tip)
+{
+	if (w->toolTip() != tip)
+		w->setToolTip(tip);
+}
+
+void setEnabledIfChanged(QWidget *w, bool on)
+{
+	if (w->isEnabled() != on)
+		w->setEnabled(on);
+}
+
 } // namespace
 
 ReplayDock::ReplayDock(QWidget *parent) : QWidget(parent)
@@ -77,39 +95,40 @@ void ReplayDock::refresh()
 	Controller &c = Controller::get();
 	const Controller::State st = c.state();
 	const bool active = st == Controller::State::Active;
-	const bool quickOn = active && c.stateText().contains("quick", Qt::CaseInsensitive);
+	const bool quickOn = c.quickOn();
 
 	// instant replay on/off
 	const bool transient = st == Controller::State::Starting || st == Controller::State::Stopping ||
 			       st == Controller::State::RestartPending;
 	if (st == Controller::State::Starting)
-		toggle_->setText(QString::fromUtf8("Starting…"));
+		setTextIfChanged(toggle_, QString::fromUtf8("Starting…"));
 	else if (transient)
-		toggle_->setText(QString::fromUtf8("Stopping…"));
+		setTextIfChanged(toggle_, QString::fromUtf8("Stopping…"));
 	else
-		toggle_->setText(c.outputOn() ? "Stop Instant Replay" : "Start Instant Replay");
-	toggle_->setEnabled(!transient);
+		setTextIfChanged(toggle_, c.outputOn() ? "Stop Instant Replay" : "Start Instant Replay");
+	setEnabledIfChanged(toggle_, !transient);
 	setStyleIfChanged(toggle_, c.outputOn() && !transient ? kStopStyle : "");
-	toggle_->setToolTip(
+	setTipIfChanged(toggle_,
 		withHotkey(QString("Start or stop the instant replay (capturing: %1)").arg(c.currentGameName()), 1));
 
 	// save buttons
 	const Config &cfg = c.config();
-	quick_->setVisible(cfg.quick_enabled);
-	save_->setText(QString("Save Replay (%1)").arg(durationText(cfg.replay_seconds)));
-	save_->setEnabled(active);
-	save_->setToolTip(withHotkey(QString("Save the last %1").arg(durationText(cfg.replay_seconds)), 0));
-	quick_->setText(QString("Save Quick Clip (%1)").arg(durationText(cfg.quick_seconds)));
-	quick_->setEnabled(quickOn);
-	quick_->setToolTip(withHotkey(QString("Save the last %1").arg(durationText(cfg.quick_seconds)), 3));
+	if (quick_->isVisible() != cfg.quick_enabled)
+		quick_->setVisible(cfg.quick_enabled);
+	setTextIfChanged(save_, QString("Save Replay (%1)").arg(durationText(cfg.replay_seconds)));
+	setEnabledIfChanged(save_, active);
+	setTipIfChanged(save_, withHotkey(QString("Save the last %1").arg(durationText(cfg.replay_seconds)), 0));
+	setTextIfChanged(quick_, QString("Save Quick Clip (%1)").arg(durationText(cfg.quick_seconds)));
+	setEnabledIfChanged(quick_, quickOn);
+	setTipIfChanged(quick_, withHotkey(QString("Save the last %1").arg(durationText(cfg.quick_seconds)), 3));
 
 	// recording / screenshot
 	// (the elapsed time is in OBS's status bar, like OBS's own recording)
 	const bool recOn = c.recordingOn(), recBusy = c.recordingBusy();
-	record_->setText(recOn ? "Stop Recording" : recBusy ? QString::fromUtf8("Finalizing…") : "Start Recording");
-	record_->setEnabled(!(recBusy && !recOn));
+	setTextIfChanged(record_, recOn ? "Stop Recording" : recBusy ? QString::fromUtf8("Finalizing…") : "Start Recording");
+	setEnabledIfChanged(record_, !(recBusy && !recOn));
 	setStyleIfChanged(record_, recOn ? kStopStyle : "");
-	record_->setToolTip(withHotkey("Start or stop a full recording", 2));
-	shot_->setToolTip(withHotkey("Take a screenshot", 4));
+	setTipIfChanged(record_, withHotkey("Start or stop a full recording", 2));
+	setTipIfChanged(shot_, withHotkey("Take a screenshot", 4));
 
 }

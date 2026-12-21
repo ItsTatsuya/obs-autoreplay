@@ -48,7 +48,7 @@ struct Config {
 	QString rate_mode = "cqp"; // cqp | vbr
 	int target_mbps = 50;
 	int max_mbps = 80;
-	QString nvenc_preset = "p5"; // p1..p7
+	QString nvenc_preset = "p4"; // p1..p7 (p4 matches p5/p6 quality at a much higher encode speed)
 	QString output_scale = "canvas"; // canvas | 1080 | 1440 | 720
 	// folders
 	QString name_folder;                                          // naming pattern of the subfolder(s), "\" = next level
@@ -58,11 +58,17 @@ struct Config {
 	// notifications
 	bool overlay_enabled = true;
 	int overlay_corner = 1; // 0 TL, 1 TR, 2 BL, 3 BR
+	// voice trigger (offline Windows SAPI 5 grammar)
+	bool voice_enabled = false;
+	QString voice_phrases = "obs clip that";
+	QString voice_sensitivity = "medium"; // low | medium | high
+	int voice_cooldown_sec = 3;
 
 	static QString defaultExcluded();
 	static QString defaultOutputDir();
 	QStringList excludedList() const;
 	int trackCount() const { return qBound(1, (int)track_names.size(), 6); }
+	bool operator==(const Config &) const = default;
 	// true when the shared encoders must be recreated for the change to take effect
 	bool encoderParamsDiffer(const Config &o) const;
 	// true when a running replay output must be recreated for the change to take effect (superset of the above)

@@ -172,11 +172,15 @@ void loadConfig(Config &c, obs_data_t *d)
 	obs_data_set_default_string(d, "rate_mode", "cqp");
 	obs_data_set_default_int(d, "target_mbps", 50);
 	obs_data_set_default_int(d, "max_mbps", 80);
-	obs_data_set_default_string(d, "nvenc_preset", "p5");
+	obs_data_set_default_string(d, "nvenc_preset", "p4");
 	obs_data_set_default_string(d, "output_scale", "canvas");
 	obs_data_set_default_string(d, "process_priority", "above_normal");
 	obs_data_set_default_bool(d, "overlay_enabled", true);
 	obs_data_set_default_int(d, "overlay_corner", 1);
+	obs_data_set_default_bool(d, "voice_enabled", false);
+	obs_data_set_default_string(d, "voice_phrases", "obs clip that");
+	obs_data_set_default_string(d, "voice_sensitivity", "medium");
+	obs_data_set_default_int(d, "voice_cooldown_sec", 3);
 	obs_data_set_default_string(d, "notify_sound", "chime");
 	obs_data_set_default_int(d, "notify_volume", 70);
 
@@ -215,7 +219,15 @@ void loadConfig(Config &c, obs_data_t *d)
 		c.max_mbps = c.target_mbps;
 	c.nvenc_preset = QString::fromUtf8(obs_data_get_string(d, "nvenc_preset"));
 	if (!QStringList{"p1", "p2", "p3", "p4", "p5", "p6", "p7"}.contains(c.nvenc_preset))
-		c.nvenc_preset = "p5";
+		c.nvenc_preset = "p4";
+	if (obs_data_get_int(d, "preset_rev") < 2 && c.rate_mode == "cqp") {
+		// 1.4.0 moved the quality presets to faster NVENC presets with the same image quality
+		// (Balanced p4 -> p3, High p5 -> p4, Ultra p6 -> p4); configs on one of the old presets follow them
+		if (c.quality == 23 && c.nvenc_preset == "p4")
+			c.nvenc_preset = "p3";
+		else if ((c.quality == 20 && c.nvenc_preset == "p5") || (c.quality == 16 && c.nvenc_preset == "p6"))
+			c.nvenc_preset = "p4";
+	}
 	c.output_scale = QString::fromUtf8(obs_data_get_string(d, "output_scale"));
 	if (!QStringList{"canvas", "1080", "1440", "720"}.contains(c.output_scale))
 		c.output_scale = "canvas";
@@ -235,6 +247,14 @@ void loadConfig(Config &c, obs_data_t *d)
 		c.process_priority = "above_normal";
 	c.overlay_enabled = obs_data_get_bool(d, "overlay_enabled");
 	c.overlay_corner = qBound(0, (int)obs_data_get_int(d, "overlay_corner"), 3);
+	c.voice_enabled = obs_data_get_bool(d, "voice_enabled");
+	c.voice_phrases = QString::fromUtf8(obs_data_get_string(d, "voice_phrases")).trimmed();
+	if (c.voice_phrases.isEmpty())
+		c.voice_phrases = "obs clip that";
+	c.voice_sensitivity = QString::fromUtf8(obs_data_get_string(d, "voice_sensitivity"));
+	if (!QStringList{"low", "medium", "high"}.contains(c.voice_sensitivity))
+		c.voice_sensitivity = "medium";
+	c.voice_cooldown_sec = qBound(1, (int)obs_data_get_int(d, "voice_cooldown_sec"), 30);
 	if (c.stop_grace_sec < 0)
 		c.stop_grace_sec = 0;
 	if (c.replay_seconds < 5)
@@ -269,6 +289,7 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_set_int(d, "target_mbps", c.target_mbps);
 	obs_data_set_int(d, "max_mbps", c.max_mbps);
 	obs_data_set_string(d, "nvenc_preset", U8(c.nvenc_preset));
+	obs_data_set_int(d, "preset_rev", 2);
 	obs_data_set_string(d, "output_scale", U8(c.output_scale));
 	obs_data_set_string(d, "name_folder", U8(c.name_folder));
 	obs_data_set_string(d, "name_file", U8(c.name_file));
@@ -278,4 +299,8 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_set_string(d, "process_priority", U8(c.process_priority));
 	obs_data_set_bool(d, "overlay_enabled", c.overlay_enabled);
 	obs_data_set_int(d, "overlay_corner", c.overlay_corner);
+	obs_data_set_bool(d, "voice_enabled", c.voice_enabled);
+	obs_data_set_string(d, "voice_phrases", U8(c.voice_phrases));
+	obs_data_set_string(d, "voice_sensitivity", U8(c.voice_sensitivity));
+	obs_data_set_int(d, "voice_cooldown_sec", c.voice_cooldown_sec);
 }

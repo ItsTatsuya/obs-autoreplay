@@ -79,7 +79,7 @@ Open the settings from **Tools → AutoReplay Settings…** or **File → Settin
 | Start/stop recording | Alt+F9 |
 | Take screenshot | Alt+F1 |
 
-To change one, click its box on the AutoReplay settings page and press the new combination. Esc cancels; Backspace or ✕ clears it. The boxes read the physical keys, so combinations that another program (ShadowPlay, Discord, …) has already claimed can still be recorded. The same hotkeys also appear on OBS's own **Hotkeys** page under "AutoReplay: …".
+To change one, click its box on the AutoReplay settings page and press the new combination. Esc cancels; Backspace or ✕ clears it. The boxes read the physical keys, so combinations that another program (ShadowPlay, Discord, …) has already claimed can still be recorded. Hotkeys are also read by a low-level keyboard listener, so quick taps are never missed and a hotkey still works while you hold an extra modifier in game (e.g. Shift to sprint), as long as no other hotkey uses that exact combination. The same hotkeys also appear on OBS's own **Hotkeys** page under "AutoReplay: …".
 
 > [!IMPORTANT]
 > The defaults are the same as NVIDIA ShadowPlay's. If you still use the NVIDIA overlay, turn off its Instant Replay or change its hotkeys, otherwise both programs react to the same keys.
@@ -99,7 +99,8 @@ The main page shows what most people need. Everything technical sits under **Adv
 | **Quick clip** | Enables the second, shorter buffer and sets its length. |
 | **Output folder** | Where clips, recordings and screenshots go. |
 | **Naming** | A preset (*Game and date*, *One folder per game*, *Folder per month, then per game*, *Same as OBS*) that fills in **Subfolder** and **File name**. Both fields mix normal text with tokens (game, replay/clip, date and time parts, FPS, resolution, clip length): click an **Insert** button or drag it into a field, click a token in a field to change its case, or hover it and press the red **×** to remove it. Press **Add subfolder** to go one folder deeper (up to four levels, each in its own **Subfolder** row). **Saves as** shows an example path. |
-| **Quality** | *Balanced*, *High*, *Ultra* or *Custom*. Custom shows rate control (CQP or VBR), quality or bitrates, and the NVENC preset. |
+| **Quality** | *Balanced*, *High*, *Ultra* or *Custom*. Custom shows rate control (CQP or VBR), quality or bitrates, and the NVENC preset. The quality value is on the H.264 scale; with NVENC HEVC or AV1 it is converted so that the same value gives about the same picture quality. |
+| **Voice trigger** | Saves a replay when you say one of your phrases (default "obs clip that"). Uses Windows' offline speech recognition and your default microphone; nothing is sent anywhere. Sensitivity and a cooldown between saves can be set. |
 | **Notifications** | Pop-up on/off and its screen corner; sound (*Chime*, *Pop*, *Windows sound* or *Off*) and volume; a button to try it out. |
 | **Hotkeys** | See [Hotkeys](#hotkeys). |
 | *Advanced:* **Encoding** | Encoder, output resolution, a button that sets OBS's canvas to your monitor's resolution, and the memory limit for the buffer. |
@@ -165,6 +166,7 @@ docs/        images for this README
 - `tools\build.cmd` builds `ar_testgame.exe <seconds>`, a fullscreen D3D11 window to test game capture, and `ar_bench.exe`, an uncapped benchmark that stamps every frame with a timestamp barcode for frame-time and quality comparisons.
 - `tools\toast\build.cmd` builds `toast_preview.exe [out_dir]`, which shows each pop-up over a neutral backdrop and saves screenshots of it (no OBS needed).
 - `tools\sound\build.cmd` builds `sound_test.exe`, which plays every notification sound.
+- `tools\tests\build.cmd` builds and runs the unit tests: clip naming (checked against a frozen copy of the 1.3.0 code), the HEVC/AV1 quality mapping, the hotkey listener (sends real F13/F14 key presses) and the voice trigger (speaks test phrases with Windows text-to-speech). `tools\tests\build.cmd bench` runs the clip-naming microbenchmark instead.
 
 ## License
 

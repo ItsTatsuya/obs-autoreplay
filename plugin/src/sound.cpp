@@ -104,12 +104,14 @@ bool play(const QString &style, int volume, bool ok)
 	if (style == "system")
 		return MessageBeep(ok ? MB_ICONASTERISK : MB_ICONHAND) != FALSE;
 	// PlaySound(SND_MEMORY | SND_ASYNC) reads the buffer while it plays, so buffers are cached for the
-	// life of the process (a handful of combinations, a few tens of KB each).
-	static QHash<QString, QByteArray> cache;
-	const QString key = QString("%1/%2/%3").arg(style).arg(volume).arg(ok);
+	// life of the process using a compact integer key (no QString formatting on every save).
+	uint32_t styleId = style == "pop" ? 1u : 0u;
+	uint32_t vol = (uint32_t)qBound(0, volume, 100);
+	uint32_t key = (styleId << 8) | (vol << 1) | (ok ? 1u : 0u);
+	static QHash<uint32_t, QByteArray> cache;
 	auto it = cache.find(key);
 	if (it == cache.end())
-		it = cache.insert(key, wav(synth(style, ok), volume));
+		it = cache.insert(key, wav(synth(style, ok), (int)vol));
 	return PlaySoundW(reinterpret_cast<LPCWSTR>(it.value().constData()), nullptr,
 			  SND_MEMORY | SND_ASYNC | SND_NODEFAULT) != FALSE;
 }

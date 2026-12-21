@@ -59,22 +59,29 @@ QColor accentFor(Kind k)
 	return QColor(0xF5, 0xA5, 0x24);
 }
 
-// Win32 extended styles, topmost and capture exclusion. Safe to call repeatedly (also after Qt recreated
-// the native window).
-void applyNative(QWidget *w)
+// Win32 extended styles, topmost and capture exclusion. Cached per HWND so repeated toasts skip redundant
+// kernel / DWM calls; applied BEFORE show() so a toast never flashes into screen capture.
+void applyNative(QWidget *w, HWND &appliedHwnd, bool raise)
 {
 	HWND hwnd = reinterpret_cast<HWND>(w->winId());
 	if (!hwnd)
 		return;
-	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-	LONG_PTR want = ex | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-	if (want != ex)
-		SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
-	if (qEnvironmentVariableIntValue("AR_OVERLAY_NO_EXCLUDE") != 1) {
-		if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+	if (hwnd != appliedHwnd) {
+		LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+		LONG_PTR want = ex | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+		if (want != ex)
+			SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+		bool ok = true;
+		if (qEnvironmentVariableIntValue("AR_OVERLAY_NO_EXCLUDE") != 1 &&
+		    !SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
 			qWarning("obs-autoreplay overlay: SetWindowDisplayAffinity failed (error %lu)", GetLastError());
+			ok = false; // not cached: retried on the next call, so a toast never stays capturable
+		}
+		if (ok)
+			appliedHwnd = hwnd;
 	}
-	SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+	if (raise)
+		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
 }
 
 class ToastWindow : public QWidget {
@@ -85,6 +92,8 @@ public:
 		setAttribute(Qt::WA_ShowWithoutActivating);
 		setAttribute(Qt::WA_NoSystemBackground);
 		setFocusPolicy(Qt::NoFocus);
+		m_titleFont = titleFont();
+		m_detailFont = detailFont();
 		m_hold.setSingleShot(true);
 		connect(&m_hold, &QTimer::timeout, this, [this] { dismiss(); });
 	}
@@ -100,8 +109,9 @@ public:
 
 		m_hold.stop();
 		place();
+		applyNative(this, m_appliedHwnd, false);
 		show();
-		applyNative(this);
+		applyNative(this, m_appliedHwnd, true);
 		update(); // a toast re-shown while visible must repaint its new content
 		m_hold.start(durationMs);
 	}
@@ -237,11 +247,9 @@ private:
 	// Sizes the toast and caches everything paintEvent needs (fonts, elided text, logo).
 	void layoutContent(const QString &title, const QString &detail)
 	{
-		m_titleFont = titleFont();
-		m_detailFont = detailFont();
 		const QFontMetrics tfm(m_titleFont);
 		const QFontMetrics dfm(m_detailFont);
-		m_titleH = tfm.height();
+		m_titleH = tfm.height(); // metrics follow the primary screen's DPI, which can change while OBS runs
 		m_detailH = dfm.height();
 		const int fixed = kPad + kLogo + kSpace + kSpace + kDisc + kPad;
 		int textW = tfm.horizontalAdvance(title);
@@ -251,12 +259,17 @@ private:
 		const int tw = w - fixed;
 		m_titleElided = tfm.elidedText(title, Qt::ElideRight, tw);
 		m_detailElided = detail.isEmpty() ? QString() : dfm.elidedText(detail, Qt::ElideRight, tw);
-		const QIcon icon = QGuiApplication::windowIcon();
-		// toasts always appear on the primary screen, so render the logo for its pixel ratio
+		// toasts always appear on the primary screen; cache logo per pixel ratio
 		const QScreen *scr = QGuiApplication::primaryScreen();
 		const qreal dpr = scr ? scr->devicePixelRatio() : 1.0;
-		m_logo = icon.isNull() ? QPixmap() : icon.pixmap(QSize(kLogo, kLogo), dpr);
-		setFixedSize(w, detail.isEmpty() ? kToastH : kToastH2);
+		if (m_logo.isNull() || dpr != m_logoDpr) {
+			const QIcon icon = QGuiApplication::windowIcon();
+			m_logo = icon.isNull() ? QPixmap() : icon.pixmap(QSize(kLogo, kLogo), dpr);
+			m_logoDpr = dpr;
+		}
+		const int h = detail.isEmpty() ? kToastH : kToastH2;
+		if (width() != w || height() != h)
+			setFixedSize(w, h);
 	}
 
 	// Rest position at the anchor.
@@ -272,6 +285,8 @@ private:
 	QFont m_titleFont, m_detailFont;
 	int m_titleH = 0, m_detailH = 0;
 	QPixmap m_logo;
+	qreal m_logoDpr = 0.0;
+	HWND m_appliedHwnd = nullptr;
 	QPoint m_anchor;
 	bool m_right = true, m_bottom = false;
 	QTimer m_hold;

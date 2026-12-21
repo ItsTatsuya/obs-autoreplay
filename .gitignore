@@ -17,3 +17,6 @@ tools/toast/platforms/
 *.log
 *.png
 !docs/*.png
+
+# unit test build output (tools/tests/build.cmd)
+tools/tests/out/

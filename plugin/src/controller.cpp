@@ -3,6 +3,9 @@
 #include "sound.hpp"
 #include "overlay.hpp"
 #include "dock.hpp"
+#include "hotkey_hook.hpp"
+#include "voice.hpp"
+#include "quality_map.hpp"
 #include <cmath>
 #include <QDateTime>
 #include <QDir>
@@ -51,11 +54,19 @@ static QString moveUnique(const QString &from, const QString &to, DWORD *err)
 	}
 }
 
-// Moves a freshly written file to `target` on the file pool, then calls done(finalPath) on the UI thread
-// (finalPath is `from` when the move failed). Never called after the plugin shut down.
-static void moveAsync(const QString &from, const QString &target, std::function<void(const QString &)> done)
+// Moves a freshly written file to `targetDir/base.ext` on the file pool (creating folders and picking a unique
+// suffix off the UI thread), then calls done(finalPath) on the UI thread (finalPath is `from` when the move
+// failed). Never called after the plugin shut down.
+static void moveAsyncToDir(const QString &from, const QString &targetDir, const QString &base, const QString &ext,
+			   std::function<void(const QString &)> done)
 {
-	filePool().start([from, target, done] {
+	filePool().start([from, targetDir, base, ext, done] {
+		QDir().mkpath(targetDir);
+		const QString target = QDir::toNativeSeparators(targetDir + "/" + base + "." + ext);
+		if (target.compare(from, Qt::CaseInsensitive) == 0) {
+			post_ui([from, done] { done(from); });
+			return;
+		}
 		DWORD err = 0;
 		const QString final = moveUnique(from, target, &err);
 		post_ui([from, final, err, done] {
@@ -157,7 +168,7 @@ void fillVideoSettings(obs_data_t *s, const QString &id, const Config &c)
 	obs_data_set_int(s, "keyint_sec", 2);
 	if (id.startsWith("obs_nvenc")) {
 		obs_data_set_string(s, "rate_control", vbr ? "VBR" : "CQP");
-		obs_data_set_int(s, "cqp", q);
+		obs_data_set_int(s, "cqp", QualityMap::nvencCqp(id, q)); // HEVC/AV1: the CQP with H.264's quality at q
 		obs_data_set_int(s, "bitrate", kbps);
 		obs_data_set_int(s, "max_bitrate", maxkbps);
 		obs_data_set_string(s, "preset", U8(c.nvenc_preset)); // v2 encoders read "preset"
@@ -198,7 +209,8 @@ void fillVideoSettings(obs_data_t *s, const QString &id, const Config &c)
 	}
 }
 
-obs_source_t *ensureSource(const char *id, const char *name, void (*fill)(obs_data_t *))
+template <typename FillFn>
+obs_source_t *ensureSource(const char *id, const char *name, FillFn &&fill)
 {
 	obs_source_t *src = obs_get_source_by_name(name);
 	if (src)
@@ -416,6 +428,7 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 		overlay_ready_ = true;
 		applySystemSettings();
 		registerHotkeys();
+		applyVoiceSettings();
 		setup();
 		if (!injector_)
 			injector_ = new SettingsInjector;
@@ -454,6 +467,7 @@ void Controller::shutdown()
 	}
 	ar_log("shutdown");
 	grace_timer_.stop();
+	HotkeyHook::stop();
 	for (int i = 0; i < S_COUNT; i++)
 		wd_[i].stop();
 	persist();
@@ -464,6 +478,7 @@ void Controller::shutdown()
 	}
 	teardownScene();
 	clearAuxSources();
+	VoiceTrigger::stop(true);
 	logPerf("shutdown");
 	// Finalize a running recording gracefully (bounded wait), then force-stop everything else.
 	if (slots_[S_REC].out && obs_output_active(slots_[S_REC].out)) {
@@ -498,7 +513,7 @@ void Controller::registerHotkeys()
 				if (!pressed)
 					return;
 				int idx = (int)(intptr_t)data;
-				post_ui([idx] { Controller::get().onHotkey(idx); });
+				post_ui([idx] { Controller::get().onHotkey(idx, "hotkey (obs)"); });
 			},
 			(void *)(intptr_t)i);
 		// A saved (even empty) binding wins so the user can unbind; defaults only when never saved.
@@ -529,30 +544,104 @@ void Controller::registerHotkeys()
 		obs_data_release(saved_hotkeys_);
 		saved_hotkeys_ = nullptr;
 	}
-	ar_log("hotkeys registered");
+	syncHotkeyHook();
+	HotkeyHook::start([](int idx) { post_ui([idx] { Controller::get().onHotkey(idx, "hotkey (ll)"); }); });
+	ar_log("hotkeys registered (+ low-latency hook active)");
 }
 
-void Controller::onHotkey(int idx)
+void Controller::setHotkeysSuspended(bool s)
 {
-	if (shut_ || hk_suspended_)
+	if (s)
+		hk_suspend_depth_++;
+	else if (hk_suspend_depth_ > 0)
+		hk_suspend_depth_--;
+}
+
+void Controller::syncHotkeyHook()
+{
+	HotkeyHook::Binding b[HotkeyHook::kMaxBindings];
+	for (int i = 0; i < HotkeyHook::kMaxBindings; i++) {
+		const HotkeyCombo c = hotkeyCombo(i);
+		if (c.isEmpty())
+			continue;
+		const obs_key_t k = obs_key_from_name(U8(c.key));
+		const int vk = k != OBS_KEY_NONE ? obs_key_to_virtual_key(k) : 0;
+		if (vk > 0 && vk < 256) {
+			b[i].vk = (uint32_t)vk;
+			b[i].ctrl = c.ctrl;
+			b[i].alt = c.alt;
+			b[i].shift = c.shift;
+			b[i].win = c.win;
+		}
+	}
+	HotkeyHook::setBindings(b);
+}
+
+void Controller::onHotkey(int idx, const char *why)
+{
+	if (shut_ || idx < 0 || idx >= 5)
 		return;
+	if (hk_suspend_depth_ > 0) {
+		ar_log("%s: %s ignored (capturing hotkey in Settings)", why, HOTKEYS[idx].id);
+		return;
+	}
+	const qint64 now = (qint64)GetTickCount64(); // monotonic: a wall-clock jump must not swallow a press
+	if (hk_last_ms_[idx] && now - hk_last_ms_[idx] < 250)
+		return; // dedupe between OBS's polling hotkey thread and the low-latency LL keyboard hook
+	hk_last_ms_[idx] = now;
 	switch (idx) {
 	case 0:
-		saveReplay("hotkey");
+		saveReplay(why);
 		break;
 	case 1:
-		toggleBuffer("hotkey");
+		toggleBuffer(why);
 		break;
 	case 2:
 		toggleRecording();
 		break;
 	case 3:
-		saveQuick("hotkey");
+		saveQuick(why);
 		break;
 	default:
 		takeScreenshot();
 		break;
 	}
+}
+
+void Controller::applyVoiceSettings()
+{
+	VoiceTrigger::Options opts;
+	opts.enabled = cfg_.voice_enabled;
+	opts.phrases = cfg_.voice_phrases;
+	opts.min_confidence = cfg_.voice_sensitivity == "low"    ? 0.50f
+			      : cfg_.voice_sensitivity == "high" ? 0.80f
+								 : 0.65f;
+	opts.cooldown_sec = qBound(1, cfg_.voice_cooldown_sec, 30);
+	if (!loaded_ || shut_)
+		return;
+	if (!opts.enabled) { // stays off without creating a thread
+		VoiceTrigger::stop();
+		return;
+	}
+	VoiceTrigger::start(
+		opts,
+		[](const QString &phrase, float conf) {
+			post_ui([phrase, conf] {
+				ar_log("voice trigger matched \"%s\" (conf=%.2f)", U8(phrase), conf);
+				Controller::get().saveReplay("voice");
+			});
+		},
+		[](const QString &status) {
+			post_ui([status] {
+				ar_log("voice trigger status: %s", U8(status));
+				Controller::get().notifyStatus();
+			});
+		});
+}
+
+QString Controller::voiceStatus() const
+{
+	return VoiceTrigger::statusText();
 }
 
 void Controller::persist()
@@ -620,6 +709,7 @@ void Controller::setHotkeyCombo(int idx, const HotkeyCombo &c)
 	obs_hotkey_load(hk_ids_[idx], arr); // replaces the existing bindings
 	obs_data_array_release(arr);
 	hk_text_valid_[idx] = false;
+	syncHotkeyHook();
 	ar_log("hotkey %s set to %s", HOTKEYS[idx].id, c.isEmpty() ? "(none)" : U8(comboText(c)));
 }
 
@@ -627,6 +717,7 @@ void Controller::hotkeysMayHaveChanged()
 {
 	for (bool &v : hk_text_valid_)
 		v = false;
+	syncHotkeyHook();
 	notifyStatus();
 }
 
@@ -682,19 +773,25 @@ HotkeyCombo Controller::comboFromVirtualKey(int vk, bool ctrl, bool alt, bool sh
 
 // ------------------------------------------------------------------ game / trigger logic
 
-bool Controller::isExcluded(const QString &exe) const
+bool Controller::isExcludedLower(const QString &exeLower) const
 {
-	QString e = exe.toLower();
-	return !e.isEmpty() && excludedList().contains(e);
+	return !exeLower.isEmpty() && excludedSet().contains(exeLower);
 }
 
-const QStringList &Controller::excludedList() const
+bool Controller::isExcluded(const QString &exe) const
 {
-	if (excluded_for_ != cfg_.excluded) { // both start empty, matching the empty list
-		excluded_ = cfg_.excludedList();
+	return !exe.isEmpty() && excludedSet().contains(exe.toLower());
+}
+
+const QSet<QString> &Controller::excludedSet() const
+{
+	if (excluded_for_ != cfg_.excluded) { // both start empty, matching the empty set
+		excluded_set_.clear();
+		for (const QString &s : cfg_.excludedList())
+			excluded_set_.insert(s);
 		excluded_for_ = cfg_.excluded;
 	}
-	return excluded_;
+	return excluded_set_;
 }
 
 QString Controller::effectiveTrigger() const
@@ -706,34 +803,7 @@ QString Controller::effectiveTrigger() const
 
 QString Controller::friendlyName(const QString &title, const QString &exe)
 {
-	auto sanitize = [](const QString &s) {
-		QString o;
-		for (QChar c : s) {
-			if (c.unicode() < 0x20 || QString("\\/:*?\"<>|").contains(c))
-				continue;
-			o += c;
-		}
-		o = o.trimmed();
-		if (o.size() > 60) {
-			int cut = 60;
-			if (o[cut - 1].isHighSurrogate())
-				cut--;
-			o = o.left(cut).trimmed();
-		}
-		while (!o.isEmpty() && (o.endsWith('.') || o.endsWith(' ')))
-			o.chop(1);
-		return o;
-	};
-	QString n = sanitize(title);
-	if (n.isEmpty()) {
-		QString e = exe;
-		if (e.endsWith(".exe", Qt::CaseInsensitive))
-			e.chop(4);
-		n = sanitize(e);
-	}
-	if (n.isEmpty())
-		n = "Game";
-	return n;
+	return Naming::gameName(title, exe);
 }
 
 void Controller::applyVisibility(const QString &reason)
@@ -781,7 +851,7 @@ void Controller::onGameStateChanged(const QString &reason)
 	if (gameActive()) {
 		cancelGrace("game hooked");
 		if (t == "game_launch")
-			startReplay("game launch: " + friendlyName(hooked_.title, hooked_.exe));
+			startReplay("game launch: " + hooked_.friendly);
 	} else if (t == "game_launch" && cfg_.stop_on_game_exit && outputOn()) {
 		scheduleGrace();
 	}
@@ -799,11 +869,13 @@ void Controller::onSourceHook(obs_source_t *src, bool on, const QString &exe, co
 	Watched &w = watched_[i];
 	w.h.on = on;
 	w.h.exe = exe;
+	w.h.exe_lower = exe.toLower();
 	w.h.title = title;
+	w.h.friendly = on ? friendlyName(title, exe) : QString();
 	if (on) {
 		w.seq = ++hook_seq_;
 		ar_log("game_capture \"%s\" HOOKED exe=%s title=\"%s\" class=%s excluded=%s", U8(w.name), U8(exe),
-		       U8(title), U8(cls), isExcluded(exe) ? "true" : "false");
+		       U8(title), U8(cls), isExcludedLower(w.h.exe_lower) ? "true" : "false");
 	} else {
 		ar_log("game_capture \"%s\" UNHOOKED", U8(w.name));
 	}
@@ -818,7 +890,7 @@ void Controller::updateHooked(const QString &reason)
 	for (const Watched &w : watched_) {
 		if (!w.h.on)
 			continue;
-		bool ex = isExcluded(w.h.exe), bestEx = best && isExcluded(best->h.exe);
+		bool ex = isExcludedLower(w.h.exe_lower), bestEx = best && isExcludedLower(best->h.exe_lower);
 		if (!best || (bestEx && !ex) || (ex == bestEx && w.seq > best->seq))
 			best = &w;
 	}
@@ -826,7 +898,7 @@ void Controller::updateHooked(const QString &reason)
 	bool was = gameActive();
 	bool changed = nh.on != hooked_.on || nh.exe != hooked_.exe || nh.title != hooked_.title;
 	if (was && changed) {
-		last_game_ = friendlyName(hooked_.title, hooked_.exe);
+		last_game_ = hooked_.friendly;
 		last_game_time_ = time(nullptr);
 	}
 	hooked_ = nh;
@@ -847,7 +919,9 @@ void Controller::queryHooked(int idx, obs_source_t *src)
 			const char *t = calldata_string(&cd, "title");
 			w.h.on = true;
 			w.h.exe = QString::fromUtf8(e ? e : "");
+			w.h.exe_lower = w.h.exe.toLower();
 			w.h.title = QString::fromUtf8(t ? t : "");
+			w.h.friendly = friendlyName(w.h.title, w.h.exe);
 			w.seq = ++hook_seq_;
 			ar_log("game_capture \"%s\" already hooked: exe=%s", U8(w.name), U8(w.h.exe));
 		} else {
@@ -1017,9 +1091,9 @@ Naming::NameContext Controller::nameContext(const QString &type, const QString &
 
 Naming::NameContext Controller::previewNameContext(const QString &scale) const
 {
-	QString game = gameActive() ? friendlyName(hooked_.title, hooked_.exe)
+	QString game = gameActive() ? hooked_.friendly
 		       : !last_game_.isEmpty() ? last_game_
-					       : QString("Deadlock");
+					       : QStringLiteral("Deadlock");
 	return nameContext("Replay", game, QDateTime::currentDateTime(), cfg_.replay_seconds, scale);
 }
 
@@ -1056,8 +1130,9 @@ bool Controller::ensureEncoders()
 	QString eid = effectiveEncoder();
 	int tracks = trackCount();
 	enc_tracks_ = tracks;
-	ar_log("creating shared encoders (encoder=%s rate=%s q=%d %d/%d Mbps preset=%s scale=%s audio=%dk x%d)", U8(eid),
-	       U8(cfg_.rate_mode), cfg_.quality, cfg_.target_mbps, cfg_.max_mbps, U8(cfg_.nvenc_preset),
+	ar_log("creating shared encoders (encoder=%s rate=%s q=%d (cqp %d) %d/%d Mbps preset=%s scale=%s audio=%dk x%d)",
+	       U8(eid), U8(cfg_.rate_mode), cfg_.quality,
+	       eid.startsWith("obs_nvenc") ? QualityMap::nvencCqp(eid, cfg_.quality) : cfg_.quality, cfg_.target_mbps, cfg_.max_mbps, U8(cfg_.nvenc_preset),
 	       U8(cfg_.output_scale), cfg_.audio_bitrate, tracks);
 
 	obs_data_t *vs = obs_data_create();
@@ -1302,13 +1377,6 @@ void Controller::onOutputStopped(int i, int gen, int code, const QString &err)
 			const QString path = r.path;
 			const int len = started ? (int)(time(nullptr) - started) : -1;
 			last_rec_ = path;
-			// {len} is only known now: rename using the patterns the recording started with
-			QString target = path;
-			if (Naming::usesToken(r.names.folder, "len") || Naming::usesToken(r.names.file, "len")) {
-				Naming::NameContext ctx = r.nameCtx;
-				ctx.lenSec = len;
-				target = libraryTarget(r.names, path, ctx);
-			}
 			auto finish = [this, len](const QString &final) {
 				if (shut_)
 					return;
@@ -1316,10 +1384,19 @@ void Controller::onOutputStopped(int i, int gen, int code, const QString &err)
 				ar_log("recording saved: %s (%ds)", U8(final), qMax(0, len));
 				showSavedInStatusBar("Recording", final);
 			};
-			if (target == path)
+			// {len} is only known now: expand once and move off the UI thread
+			if (Naming::usesToken(r.names.folder, "len") || Naming::usesToken(r.names.file, "len")) {
+				Naming::NameContext ctx = r.nameCtx;
+				ctx.lenSec = len;
+				Naming::Result res = Naming::expand(r.names.folder, r.names.file, ctx);
+				QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
+				for (const QString &f : res.folders)
+					dir += "/" + f;
+				QString ext = QFileInfo(path).suffix();
+				moveAsyncToDir(path, dir, res.file, ext.isEmpty() ? QStringLiteral("mp4") : ext, finish);
+			} else {
 				finish(path);
-			else
-				moveAsync(path, target, finish);
+			}
 		}
 	} else if (code != 0 && prev != State::Stopping) {
 		ar_warn("replay output stopped with error");
@@ -1433,8 +1510,13 @@ void Controller::onScreenshotTaken()
 		return;
 	}
 	QString name = currentGameName();
-	// The target is worked out here; the move itself can copy across drives, so it runs off the UI thread.
-	QString target = libraryTarget(patterns(), path, nameContext("Screenshot", name, QDateTime::currentDateTime(), -1));
+	// Expand once; mkpath + unique name check + move all run off the UI thread on filePool().
+	Naming::Result res = Naming::expand(cfg_.name_folder, cfg_.name_file,
+					    nameContext("Screenshot", name, QDateTime::currentDateTime(), -1));
+	QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
+	for (const QString &f : res.folders)
+		dir += "/" + f;
+	QString ext = QFileInfo(path).suffix();
 	const QString sound = cfg_.notify_sound;
 	const int volume = cfg_.notify_volume;
 	auto finish = [sound, volume](const QString &final) {
@@ -1442,11 +1524,7 @@ void Controller::onScreenshotTaken()
 		ar_log("screenshot saved: %s", U8(final));
 		showSavedInStatusBar("Screenshot", final);
 	};
-	if (target == path) {
-		finish(path);
-		return;
-	}
-	moveAsync(path, target, finish);
+	moveAsyncToDir(path, dir, res.file, ext.isEmpty() ? QStringLiteral("png") : ext, finish);
 }
 
 // Same wording and duration as OBS's own "Recording saved to '...'" status bar message.
@@ -1468,10 +1546,10 @@ static void showSavedInStatusBar(const char *what, const QString &path)
 QString Controller::clipName(int seconds) const
 {
 	if (gameActive())
-		return friendlyName(hooked_.title, hooked_.exe);
+		return hooked_.friendly;
 	if (!last_game_.isEmpty() && (time(nullptr) - last_game_time_) < seconds)
 		return last_game_;
-	return "Desktop";
+	return QStringLiteral("Desktop");
 }
 
 // The library path a freshly written file belongs at (folders created, free name picked), or the file itself
@@ -1501,8 +1579,13 @@ void Controller::onReplaySaved(int slot, const QString &rawPath)
 	QString name = clipName(secs);
 	int started = slots_[slot].started ? (int)(time(nullptr) - slots_[slot].started) : secs;
 	int len = qMax(0, qMin(secs, started));
-	const QString target = libraryTarget(patterns(), path,
-					     nameContext(slot == S_QUICK ? "Clip" : "Replay", name, QDateTime::currentDateTime(), len));
+	// Expand once; mkpath + unique name check + move all run off the UI thread on filePool().
+	Naming::Result res = Naming::expand(cfg_.name_folder, cfg_.name_file,
+					    nameContext(slot == S_QUICK ? "Clip" : "Replay", name, QDateTime::currentDateTime(), len));
+	QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
+	for (const QString &f : res.folders)
+		dir += "/" + f;
+	QString ext = QFileInfo(path).suffix();
 	// The move can copy across drives, so it runs off the UI thread; the toast and last_clip_ follow it.
 	auto finish = [this, slot, len](const QString &final) {
 		if (shut_)
@@ -1517,10 +1600,7 @@ void Controller::onReplaySaved(int slot, const QString &rawPath)
 		showSavedInStatusBar(slot == S_QUICK ? "Quick clip" : "Replay", final);
 		notifyStatus();
 	};
-	if (target == path)
-		finish(path);
-	else
-		moveAsync(path, target, finish);
+	moveAsyncToDir(path, dir, res.file, ext.isEmpty() ? QStringLiteral("mp4") : ext, finish);
 }
 
 // ------------------------------------------------------------------ audio routing / game capture
@@ -1749,16 +1829,36 @@ static QString fmtFrames(double bad, double total)
 	return QString("%1 frames (%2 %)").arg((qulonglong)bad).arg(total > 0 ? bad * 100.0 / total : 0.0, 0, 'f', 2);
 }
 
+Controller::PerfSnap Controller::perfSnapshot() const
+{
+	PerfSnap s;
+	s.lagged = obs_get_lagged_frames();
+	s.total = obs_get_total_frames();
+	if (video_t *v = obs_get_video()) {
+		s.hasVideo = true;
+		s.skipped = video_output_get_skipped_frames(v);
+		s.vtotal = video_output_get_total_frames(v);
+	}
+	if (obs_output_t *o = slots_[S_MAIN].out) {
+		s.hasOut = true;
+		s.dropped = obs_output_get_frames_dropped(o);
+		s.ototal = obs_output_get_total_frames(o);
+	}
+	return s;
+}
+
 QStringList Controller::perfLines() const
 {
+	return perfLines(perfSnapshot());
+}
+
+QStringList Controller::perfLines(const PerfSnap &s) const
+{
 	QStringList r;
-	r << "Rendering lag: " + fmtFrames(obs_get_lagged_frames(), obs_get_total_frames());
-	video_t *v = obs_get_video();
-	r << "Encoding lag: " + (v ? fmtFrames(video_output_get_skipped_frames(v), video_output_get_total_frames(v))
-				  : QString("n/a"));
-	obs_output_t *o = slots_[S_MAIN].out;
-	r << "Replay dropped: " + (o ? fmtFrames(obs_output_get_frames_dropped(o), obs_output_get_total_frames(o))
-				    : QString("n/a"));
+	r.reserve(3);
+	r << "Rendering lag: " + fmtFrames(s.lagged, s.total);
+	r << "Encoding lag: " + (s.hasVideo ? fmtFrames(s.skipped, s.vtotal) : QStringLiteral("n/a"));
+	r << "Replay dropped: " + (s.hasOut ? fmtFrames(s.dropped, s.ototal) : QStringLiteral("n/a"));
 	return r;
 }
 
@@ -2114,6 +2214,10 @@ void Controller::applyConfig(const Config &c)
 	       U8(c.encoder), U8(c.rate_mode), c.quality);
 	persist();
 	applySystemSettings();
+	// only touch the recognizer when its own options change (rebuilding it drops audio for a moment)
+	if (c.voice_enabled != old.voice_enabled || c.voice_phrases != old.voice_phrases ||
+	    c.voice_sensitivity != old.voice_sensitivity || c.voice_cooldown_sec != old.voice_cooldown_sec)
+		applyVoiceSettings();
 	if (desk_src_ && !c.monitor_id.isEmpty() && c.monitor_id != old.monitor_id)
 		ensureMonitor();
 	if (loaded_ && !shut_ && old.scene_mode != c.scene_mode) {
@@ -2198,7 +2302,7 @@ QString Controller::sceneNotice() const
 
 QString Controller::currentGameName() const
 {
-	return gameActive() ? friendlyName(hooked_.title, hooked_.exe) : QString("Desktop");
+	return gameActive() ? hooked_.friendly : QStringLiteral("Desktop");
 }
 
 QString Controller::setCanvasToMonitor(int fps)
