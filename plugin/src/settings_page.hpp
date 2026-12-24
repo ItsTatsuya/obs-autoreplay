@@ -15,6 +15,9 @@ class QSlider;
 class QLineEdit;
 class QListWidget;
 class QToolButton;
+class QTabBar;
+class QStackedWidget;
+class QProgressBar;
 class QTimer;
 class QGroupBox;
 class QFormLayout;
@@ -56,20 +59,24 @@ private:
 	// build
 	QGroupBox *addGroup(QVBoxLayout *page, const QString &title);
 	QFormLayout *addForm(QGroupBox *g);
-	void buildStatus(QVBoxLayout *page);
-	void buildInstantReplay(QVBoxLayout *page);
+	QVBoxLayout *addTab(const QString &title);
+	void buildBasics(QVBoxLayout *page);
+	QWidget *buildExcluded();
 	void buildClips(QVBoxLayout *page);
-	void buildVideo(QVBoxLayout *page, QVBoxLayout *adv);
+	void buildVideo(QVBoxLayout *page);
 	void buildAudio(QVBoxLayout *page);
 	void buildInputs(QVBoxLayout *page);
-	void buildNotifications(QVBoxLayout *page);
+	void buildAlerts(QVBoxLayout *page);
 	void buildHotkeys(QVBoxLayout *page);
 	void buildVoice(QVBoxLayout *page);
 	void buildAdvanced(QVBoxLayout *page);
+	QString voicePhrases() const;
+	void updateVoiceStatus();
 	void onHotkeyCaptured(int idx, const HotkeyCombo &c);
 	void hookDirty(QWidget *root);
 	void applyMuted();
-	void equalizeLabels();
+	void equalizeLabels(const QList<QFormLayout *> &forms);
+	QLabel *addHint(QFormLayout *f, const QString &text);
 
 	Config collect() const;
 	void markDirty();
@@ -101,14 +108,14 @@ private:
 	void relayoutInputs();
 	void updateDeviceColumn();
 	void previewSound();
+	void previewToast();
 	void setupDeviceCombo(InputCard &k, const QString &type, const QString &current);
 	void onInputTypeChanged(QComboBox *src);
 	void refreshSourceItems();
 	void updateTrackUi();
 	QList<AudioInput> collectInputs() const;
 
-	static constexpr int HK = 5;
-	static constexpr int HK_QUICK = 3;
+	static constexpr int HK = Controller::kHotkeys;
 
 	bool loading_ = false;
 	bool dirty_ = false;
@@ -122,16 +129,15 @@ private:
 	bool customForced_ = false;
 
 	// status
-	QLabel *lblDot_, *lblState_, *lblRec_, *lblGame_, *lblClip_, *lblPending_;
-	QString dotColor_;
-	QWidget *statusBox_;
+	QLabel *lblPending_;
+	QLabel *lblMemory_ = nullptr;
 
 	// instant replay / clips
 	QComboBox *cmbScenes_, *cmbTrigger_, *cmbMode_, *cmbMonitor_;
 	QLabel *lblScenesHint_ = nullptr, *lblInputsOwn_ = nullptr;
-	QCheckBox *chkStopExit_, *chkQuick_;
-	QSpinBox *spnGrace_, *spnSeconds_, *spnMb_, *spnQuick_;
-	QLabel *lblGraceAfter_ = nullptr, *lblQuickLen_ = nullptr;
+	QCheckBox *chkStopExit_;
+	QSpinBox *spnGrace_, *spnSeconds_, *spnMb_;
+	QLabel *lblGraceAfter_ = nullptr;
 	QLineEdit *edtDir_;
 	// clip naming
 	QComboBox *cmbNaming_ = nullptr;
@@ -157,8 +163,10 @@ private:
 	QHash<QString, NameValueList> choiceCache_;
 	// notifications / hotkeys / advanced
 	QCheckBox *chkOverlay_, *chkSwitch_;
+	QSpinBox *spnPopup_;
 	QCheckBox *chkCleanShutdown_ = nullptr;
-	QComboBox *cmbCorner_, *cmbPriority_, *cmbSound_;
+	QTimer *previewEnd_ = nullptr;
+	QComboBox *cmbCorner_, *cmbPopup_, *cmbPriority_, *cmbSound_;
 	QSlider *sldVolume_ = nullptr;
 	QLabel *lblVolume_ = nullptr;
 	QWidget *wSound_ = nullptr, *wVolume_ = nullptr;
@@ -169,16 +177,18 @@ private:
 	QLabel *lblHkNote_ = nullptr;
 	QCheckBox *chkVoice_ = nullptr;
 	QLineEdit *edtVoicePhrases_ = nullptr;
-	QComboBox *cmbVoiceSens_ = nullptr;
+	QComboBox *cmbVoicePhrase_ = nullptr, *cmbVoiceSens_ = nullptr;
 	QComboBox *cmbVoiceMic_ = nullptr;
-	QSpinBox *spnVoiceCooldown_ = nullptr;
 	QLabel *lblVoiceStatus_ = nullptr;
-	QToolButton *btnAdvanced_ = nullptr;
-	QWidget *advanced_ = nullptr;
+	QLabel *lblVoiceWarn_ = nullptr, *lblVoiceHint_ = nullptr, *lblVoiceHeard_ = nullptr;
+	QProgressBar *voiceMeter_ = nullptr;
+	QList<QWidget *> voiceGroups_;
 	bool multiMonitor_ = false;
 	QLabel *lblPerf_;
 
-	QList<QFormLayout *> forms_;
+	QTabBar *tabs_ = nullptr;
+	QStackedWidget *stack_ = nullptr;
+	QList<QList<QFormLayout *>> forms_; // per tab
 	QHash<QWidget *, QFormLayout *> rowForm_;
-	QTimer *timer_;
+	QTimer *timer_, *meterTimer_;
 };

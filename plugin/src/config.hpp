@@ -24,7 +24,7 @@ struct Config {
 	int stop_grace_sec = 15;
 	QString excluded;
 	QString output_dir;
-	QString notify_sound = "chime"; // chime | pop | system | off
+	QString notify_sound = "tick"; // see Sound::play()
 	int notify_volume = 70;            // 0..100
 	int replay_seconds = 300;
 	int replay_max_mb = 3000;
@@ -38,9 +38,6 @@ struct Config {
 	QString scene_mode = "plugin"; // plugin | own
 	bool ownScenes() const { return scene_mode == "own"; }
 
-	// quick clip
-	bool quick_enabled = true;
-	int quick_seconds = 30;
 	// audio
 	QStringList track_names = {"Full mix", "Game", "Microphone"}; // 1..6 entries
 	QList<AudioInput> audio_inputs;
@@ -48,7 +45,7 @@ struct Config {
 	QString rate_mode = "cqp"; // cqp | vbr
 	int target_mbps = 50;
 	int max_mbps = 80;
-	QString nvenc_preset = "p4"; // p1..p7 (p4 matches p5/p6 quality at a much higher encode speed)
+	QString nvenc_preset = "p3"; // p1..p7 (p3 matches p4..p6 quality at a much higher encode speed)
 	QString output_scale = "canvas"; // canvas | 1080 | 1440 | 720
 	// folders
 	QString name_folder;                                          // naming pattern of the subfolder(s), "\" = next level
@@ -58,13 +55,15 @@ struct Config {
 	bool clean_windows_shutdown = true; // finish recordings and skip OBS's safe-mode prompt after a Windows shutdown
 	// notifications
 	bool overlay_enabled = true;
-	int overlay_corner = 1; // 0 TL, 1 TR, 2 BL, 3 BR
-	// voice trigger (offline Windows SAPI 5 grammar)
+	int overlay_corner = 1; // Overlay::Corner
+	QString overlay_style = "picture"; // see Overlay::kStyles
+	int overlay_seconds = 3;
+	// voice trigger
 	bool voice_enabled = false;
 	QString voice_phrases = "obs clip that";
-	QString voice_sensitivity = "medium"; // low | medium | high
+	QString voice_sensitivity = "normal"; // strict | normal | sensitive
 	int voice_cooldown_sec = 3;
-	QString voice_mic; // SAPI audio input token id; empty = Windows default recording device
+	QString voice_mic; // Windows audio endpoint id; empty = Windows default recording device
 
 	static QString defaultExcluded();
 	static QString defaultOutputDir();

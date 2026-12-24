@@ -106,6 +106,9 @@ void threadMain()
 	g_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
 	memset(g_key_down, 0, sizeof(g_key_down));
 
+	// Windows holds back every key press until this thread has seen it, also for the game: answer at once even when
+	// all cores are busy. It only runs for a few microseconds per key.
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 	g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, llKeyboardProc, GetModuleHandleW(nullptr), 0);
 	while (g_running.load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
 		TranslateMessage(&msg);

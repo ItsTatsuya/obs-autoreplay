@@ -27,6 +27,8 @@ class Controller {
 public:
 	enum class State { Stopped, Starting, Active, Stopping, RestartPending };
 
+	static constexpr int kHotkeys = 2; // save, instant replay on/off
+
 	static Controller &get();
 
 	void init(); // module load: read config
@@ -38,25 +40,23 @@ public:
 	void applyConfig(const Config &c);
 	void persist();
 
-	// state of the main instant replay (RestartPending while it stops for a restart)
+	// state of the instant replay (RestartPending while it stops for a restart)
 	State state() const;
-	bool outputOn() const { return slotOn(S_MAIN); }
-	bool quickOn() const { return slots_[S_MAIN].st == State::Active && cfg_.quick_enabled && slots_[S_QUICK].st == State::Active; }
+	bool outputOn() const { return replay_.st == State::Starting || replay_.st == State::Active; }
 	void toggleBuffer(const char *why);
-	void saveReplay(const char *why);
-	void saveQuick(const char *why);
-	void toggleRecording();
-	void takeScreenshot();
-	bool recordingOn() const { return slotOn(S_REC); }
-	bool recordingBusy() const { return slots_[S_REC].st != State::Stopped; }
+	void showClipPopup(const QString &game, int seconds); // with a picture of what is being captured
+	void saveReplay(const char *why); // shows the pop-up and plays the sound right away
 
 	// status for the GUI
-	QString stateText() const;
-	QString recordingText() const;
-	QString pendingNotice() const;
 	QString sceneNotice() const; // own-scenes mode: warning when no Game Capture source is found
 	QString encoderNotice() const; // warning when the chosen encoder is missing and another one is used
+	QString voicePhrase() const; // the first phrase, as shown to the user
 	QString voiceStatus() const;
+	bool voiceListening() const { return voiceStatus().startsWith(QLatin1String("Listening")); }
+	QString voiceHeard() const; // what the voice trigger last heard and when; empty = nothing yet
+	int bufferedSeconds() const; // how much the instant replay would save right now
+	int replayMegabytes() const; // memory a full instant replay takes, going by the last clip; 0 = none saved yet
+	QString lastProblem() const; // the last failure, for a minute after it happened
 	struct PerfSnap {
 		uint64_t lagged = 0, total = 0, skipped = 0, vtotal = 0;
 		uint64_t dropped = 0, ototal = 0;
@@ -70,6 +70,7 @@ public:
 	Naming::NameContext previewNameContext(const QString &scale) const; // example values for the naming preview; scale = output scale to show
 	QString encoderName() const;
 	QString lastClip() const { return last_clip_; }
+	qint64 freeDiskBytes() const; // on the output folder's drive; -1 = not reachable, -2 = network share
 	QList<QPair<QString, QString>> availableEncoders() const; // id, friendly name
 	QList<QPair<QString, QString>> monitorChoices() const;    // id, name
 	QString currentMonitorId() const;
@@ -101,37 +102,27 @@ private:
 		QString exe, exe_lower, title, friendly;
 	};
 
-	enum Slot { S_MAIN = 0, S_QUICK = 1, S_REC = 2, S_COUNT = 3 };
-	struct OutSlot {
+	struct Output {
 		obs_output_t *out = nullptr;
 		State st = State::Stopped; // Stopped / Starting / Active / Stopping only
 		int gen = 0;
 		std::unique_ptr<SigCtx> sig;
 		time_t started = 0;
-		QString path; // recording target file
-		Naming::Patterns names;      // recording: naming patterns at start, so a later settings change cannot affect the rename
-		Naming::NameContext nameCtx; // recording: game, start time, fps and size at start
 	};
-	bool slotOn(int i) const { return slots_[i].st == State::Starting || slots_[i].st == State::Active; }
-	bool replayBusy() const { return slots_[S_MAIN].st != State::Stopped || slots_[S_QUICK].st != State::Stopped; }
-	bool anyOut() const { return replayBusy() || recordingBusy(); }
+	bool replayBusy() const { return replay_.st != State::Stopped; }
 
 	// output lifecycle
 	QString effectiveEncoder() const;
 	bool ensureEncoders();
 	void releaseEncodersIfIdle();
-	bool createAndStart(int i, const QString &why);
-	void destroySlot(int i);
+	bool createAndStart(const QString &why);
+	void destroyOutput();
 	void startReplay(const QString &why);
 	void stopReplay(const QString &why);
-	void stopSlot(int i, const QString &why);
 	void requestRestart(const QString &why);
-	void startRecording();
-	void onOutputStarted(int i, int gen);
-	void onOutputStopped(int i, int gen, int code, const QString &err);
-	void afterSlotStopped();
-	void onReplaySaved(int slot, const QString &path);
-	void onScreenshotTaken();
+	void onOutputStarted(int gen);
+	void onOutputStopped(int gen, int code, const QString &err);
+	void onReplaySaved(const QString &path);
 	void logPerf(const char *when) const;
 	int trackCount() const { return cfg_.trackCount(); }
 	QString trackTitle(int t) const;
@@ -142,13 +133,8 @@ private:
 	void applySystemSettings();
 	void fail(const QString &title, const QString &detail = QString());
 	// scale: output scale for {res}; empty = the configured one
-	Naming::NameContext nameContext(const QString &type, const QString &game, const QDateTime &when, int lenSec,
+	Naming::NameContext nameContext(const QString &game, const QDateTime &when, int lenSec,
 					const QString &scale = QString()) const;
-	Naming::Patterns patterns() const { return {cfg_.name_folder, cfg_.name_file}; }
-	QString libraryPath(const Naming::Patterns &p, const Naming::NameContext &ctx, const QString &ext, bool unique) const;
-	QString uniquePath(const QString &dir, const QString &base, const QString &ext) const;
-	// where path belongs under patterns p (folders created, free name picked); path itself when already there
-	QString libraryTarget(const Naming::Patterns &p, const QString &path, const Naming::NameContext &ctx) const;
 
 	// trigger / game logic
 	bool isExcluded(const QString &exe) const;
@@ -195,11 +181,10 @@ private:
 	Config cfg_;
 	bool loaded_ = false, setup_done_ = false, shut_ = false;
 	bool restart_after_stop_ = false;
-	bool pending_enc_ = false; // encoder changes waiting for the recording to stop
 	std::function<void()> after_stop_;
 
-	OutSlot slots_[S_COUNT];
-	QTimer wd_[S_COUNT];
+	Output replay_;
+	QTimer stop_timer_; // forces the replay to stop if it does not by itself
 	obs_encoder_t *venc_ = nullptr;
 	obs_encoder_t *aenc_[6] = {};
 	int enc_tracks_ = 0; // audio encoders currently created
@@ -214,11 +199,16 @@ private:
 	mutable QString excluded_for_;
 	mutable QString eff_encoder_, eff_for_; // effectiveEncoder() result for the configured encoder eff_for_
 	uint32_t prio_applied_ = 0; // process priority class the plugin last set; 0 = never changed it
-	QString last_clip_, last_rec_;
+	QString last_clip_;
+	double clip_bytes_per_sec_ = 0; // size of the last clip per second of video
+	QString problem_;
+	time_t problem_time_ = 0;
+	QString voice_heard_;
+	time_t voice_heard_time_ = 0;
+	bool voice_heard_saved_ = false;
+	QTimer save_timer_; // runs while a clip is being written; reports a save that never finishes
 	bool overlay_ready_ = false;
 	QTimer grace_timer_;
-	bool screenshot_pending_ = false;
-	qint64 screenshot_req_ms_ = 0;
 
 	obs_source_t *game_src_ = nullptr;
 	obs_source_t *desk_src_ = nullptr;
@@ -238,14 +228,13 @@ private:
 	QString last_game_;
 	time_t last_game_time_ = 0;
 	int last_vis_ = -1;
-	obs_hotkey_id hk_ids_[5] = {OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID,
-				    OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
+	obs_hotkey_id hk_ids_[kHotkeys] = {OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
 	obs_data_t *saved_hotkeys_ = nullptr; // loaded config root, released once registerHotkeys read the bindings
 	bool hotkeys_registered_ = false;
 	int hk_suspend_depth_ = 0;
-	qint64 hk_last_ms_[5] = {}; // dedupe between OBS's polling hotkey thread and the LL keyboard hook
-	mutable QString hk_text_[5];
-	mutable bool hk_text_valid_[5] = {};
+	qint64 hk_last_ms_[kHotkeys] = {}; // dedupe between OBS's polling hotkey thread and the LL keyboard hook
+	mutable QString hk_text_[kHotkeys];
+	mutable bool hk_text_valid_[kHotkeys] = {};
 	QPointer<SettingsPage> page_;
 	QPointer<ReplayDock> dock_;
 	bool dock_registered_ = false;

@@ -10,16 +10,11 @@ namespace Naming {
 
 struct NameContext {
 	QString game; // "Desktop" when no game
-	QString type; // Replay | Clip | Recording | Screenshot
+	QString type; // always "Replay"; {type} is no longer offered, but patterns may still have it
 	QDateTime when;
 	int lenSec = -1; // clip length, unknown when < 0
 	double fps = 0;
 	int width = 0, height = 0;
-};
-
-// A folder and a file name pattern.
-struct Patterns {
-	QString folder, file;
 };
 
 struct Preset {

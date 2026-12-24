@@ -34,8 +34,11 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QProgressBar>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStandardItemModel>
+#include <QTabBar>
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
@@ -48,11 +51,11 @@
 
 namespace {
 
-const char *kGreen = "#3fb950";
-const char *kGrey = "#8b949e";
 const char *kAmber = "#d29922";
-const char *kExtNote = "Replays and clips are saved as .mp4. Recordings may be .mkv and screenshots .png.";
-const char *kRed = "#da3633";
+const char *kExtNote = "Clips are saved as .mp4.";
+const char *kDefaultPhrase = "obs clip that";
+// in the order of Controller's hotkeys
+const char *kHotkeyNames[Controller::kHotkeys] = {"Save a clip", "Turn instant replay on or off"};
 
 void openFolder(const QString &dir)
 {
@@ -65,7 +68,9 @@ QLabel *mutedLabel(const QString &text = QString(), bool wrap = false)
 	auto *l = new QLabel(text);
 	l->setProperty("muted", true);
 	l->setWordWrap(wrap);
-	l->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	QSizePolicy sp(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	sp.setHeightForWidth(wrap); // without it a form layout reserves the height of a much narrower label
+	l->setSizePolicy(sp);
 	return l;
 }
 
@@ -87,8 +92,7 @@ public:
 		setSingleStep(step);
 	}
 
-protected:
-	QString textFromValue(int v) const override
+	static QString describe(int v)
 	{
 		const int m = v / 60, sec = v % 60;
 		if (m == 0)
@@ -97,6 +101,9 @@ protected:
 			return QString("%1 min").arg(m);
 		return QString("%1 min %2 s").arg(m).arg(sec);
 	}
+
+protected:
+	QString textFromValue(int v) const override { return describe(v); }
 	int valueFromText(const QString &text) const override
 	{
 		bool ok = false;
@@ -406,7 +413,7 @@ QFormLayout *SettingsPage::addForm(QGroupBox *g)
 	f->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
 	f->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
 	static_cast<QVBoxLayout *>(g->layout())->addLayout(f);
-	forms_ << f;
+	forms_[tabs_->count() - 1] << f;
 	return f;
 }
 
@@ -426,23 +433,31 @@ void SettingsPage::addRow(QFormLayout *f, QWidget *field)
 	rowForm_.insert(field, f);
 }
 
+// A sentence of explanation under the setting it belongs to.
+QLabel *SettingsPage::addHint(QFormLayout *f, const QString &text)
+{
+	QLabel *l = mutedLabel(text, true);
+	addRow(f, l);
+	return l;
+}
+
 void SettingsPage::showRow(QWidget *field, bool on)
 {
 	if (QFormLayout *f = rowForm_.value(field))
 		f->setRowVisible(field, on);
 }
 
-void SettingsPage::equalizeLabels()
+void SettingsPage::equalizeLabels(const QList<QFormLayout *> &forms)
 {
 	int w = 0;
-	for (QFormLayout *f : forms_)
+	for (QFormLayout *f : forms)
 		for (int r = 0; r < f->rowCount(); r++)
 			if (QLayoutItem *it = f->itemAt(r, QFormLayout::LabelRole))
 				if (it->widget())
 					w = qMax(w, it->widget()->sizeHint().width());
-	// One label column for the whole page, right-aligned and vertically centred on its field; fields fill
+	// One label column per tab, right-aligned and vertically centred on its field; fields fill
 	// the width, exactly like OBS's own pages.
-	for (QFormLayout *f : forms_)
+	for (QFormLayout *f : forms)
 		for (int r = 0; r < f->rowCount(); r++) {
 			QWidget *field = nullptr;
 			if (QLayoutItem *fi = f->itemAt(r, QFormLayout::FieldRole))
@@ -453,7 +468,10 @@ void SettingsPage::equalizeLabels()
 				continue;
 			lbl->setMinimumWidth(w);
 			int fh = field ? field->sizeHint().height() : 0;
-			if (fh > 48) {
+			auto *text = qobject_cast<QLabel *>(field);
+			if (text && text->wordWrap()) {
+				lbl->setAlignment(Qt::AlignRight | Qt::AlignTop); // level with the first line
+			} else if (fh > 48) {
 				// tall field (list, multi-line text): label sits level with its first line
 				lbl->setAlignment(Qt::AlignRight | Qt::AlignTop);
 				lbl->setContentsMargins(0, 6, 0, 0);
@@ -467,11 +485,9 @@ void SettingsPage::equalizeLabels()
 
 // ------------------------------------------------------------------ construction
 
-SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent)
+// A tab with its own scroll area; returns the layout its groups go into.
+QVBoxLayout *SettingsPage::addTab(const QString &title)
 {
-	setObjectName("arPage");
-	auto *outer = new QVBoxLayout(this);
-	outer->setContentsMargins(0, 0, 0, 0);
 	auto *sa = new QScrollArea;
 	sa->setWidgetResizable(true);
 	sa->setFrameShape(QFrame::NoFrame);
@@ -481,187 +497,138 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent)
 	lay->setContentsMargins(9, 0, 9, 0);
 	lay->setSpacing(10);
 	sa->setWidget(body);
-	outer->addWidget(sa);
+	stack_->addWidget(sa);
+	tabs_->addTab(title);
+	forms_.append(QList<QFormLayout *>());
+	return lay;
+}
 
-	// everything technical lives in a collapsed "Advanced" section below the everyday settings
-	advanced_ = new QWidget;
-	auto *adv = new QVBoxLayout(advanced_);
-	adv->setContentsMargins(0, 0, 0, 0);
-	adv->setSpacing(10);
+SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent)
+{
+	setObjectName("arPage");
+	auto *outer = new QVBoxLayout(this);
+	outer->setContentsMargins(0, 0, 0, 0);
+	outer->setSpacing(8);
+	lblPending_ = new QLabel; // only there while something needs attention
+	lblPending_->setWordWrap(true);
+	lblPending_->setContentsMargins(9, 0, 9, 0);
+	lblPending_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	lblPending_->setStyleSheet(QString("color: %1;").arg(kAmber));
+	lblPending_->hide();
+	outer->addWidget(lblPending_);
+	tabs_ = new QTabBar;
+	tabs_->setDrawBase(false);
+	tabs_->setExpanding(false);
+	tabs_->setUsesScrollButtons(true);
+	stack_ = new QStackedWidget;
+	auto *tabRow = new QHBoxLayout; // in line with the cards below
+	tabRow->setContentsMargins(9, 0, 9, 0);
+	tabRow->addWidget(tabs_, 1);
+	outer->addLayout(tabRow);
+	outer->addWidget(stack_, 1);
 
-	buildStatus(lay);
-	buildInstantReplay(lay);
-	buildClips(lay);
-	buildVideo(lay, adv);
-	buildNotifications(lay);
-	buildHotkeys(lay);
-	buildVoice(lay);
-	buildAudio(adv);
-	buildInputs(adv);
-	buildAdvanced(adv);
-
-	static bool advOpen = false; // remembered while OBS runs
-	btnAdvanced_ = new QToolButton;
-	btnAdvanced_->setText("Advanced settings");
-	btnAdvanced_->setCheckable(true);
-	btnAdvanced_->setAutoRaise(true);
-	btnAdvanced_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-	btnAdvanced_->setCursor(Qt::PointingHandCursor);
-	auto syncAdv = [this](bool on) {
-		advOpen = on;
-		btnAdvanced_->setArrowType(on ? Qt::DownArrow : Qt::RightArrow);
-		advanced_->setVisible(on);
+	const QList<QPair<QString, void (SettingsPage::*)(QVBoxLayout *)>> pages = {
+		{"Basics", &SettingsPage::buildBasics},    {"Quality", &SettingsPage::buildVideo},
+		{"Audio", &SettingsPage::buildAudio},      {"Hotkeys", &SettingsPage::buildHotkeys},
+		{"Voice", &SettingsPage::buildVoice},      {"Alerts", &SettingsPage::buildAlerts},
+		{"File names", &SettingsPage::buildClips}, {"Advanced", &SettingsPage::buildAdvanced},
 	};
-	connect(btnAdvanced_, &QToolButton::toggled, this, syncAdv);
-	btnAdvanced_->setChecked(advOpen);
-	syncAdv(advOpen);
-	lay->addWidget(btnAdvanced_, 0, Qt::AlignLeft);
-	lay->addWidget(advanced_);
-	lay->addStretch(1);
+	for (const auto &p : pages) {
+		QVBoxLayout *lay = addTab(p.first);
+		(this->*p.second)(lay);
+		lay->addStretch(1);
+	}
+	static int lastTab = 0; // remembered while OBS runs
+	connect(tabs_, &QTabBar::currentChanged, this, [this](int i) {
+		lastTab = i;
+		stack_->setCurrentIndex(i);
+	});
+	tabs_->setCurrentIndex(lastTab);
+	stack_->setCurrentIndex(lastTab);
 
 	setStyleSheet(R"(
+QTabBar::tab { padding: 6px 12px; }
 QListWidget#arExcluded { border: 1px solid palette(mid); border-radius: 4px; }
 QToolButton#arTrack { border: 1px solid palette(mid); border-radius: 3px; padding: 1px; min-width: 18px; }
 QPushButton#arPill { background: palette(button); color: palette(button-text); border: 1px solid palette(mid); border-radius: 10px; padding: 2px 10px; min-height: 16px; }
 QPushButton#arPill:hover { background: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }
 QLabel#arSaves { background: palette(base); border-radius: 3px; padding: 6px 8px; }
-QToolButton#arTrack:checked { background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); }
+QToolButton#arTrack:checked { background: #2f6fed; color: white; border: 1px solid #2f6fed; }
 )");
 
-	for (auto *cb : body->findChildren<QComboBox *>())
+	for (auto *cb : stack_->findChildren<QComboBox *>())
 		if (!cb->property("noDirty").toBool())
 			tame(cb);
-	equalizeLabels();
-	hookDirty(body);
+	for (const QList<QFormLayout *> &forms : forms_)
+		equalizeLabels(forms);
+	hookDirty(stack_);
 	auto *guard = new WheelGuard(this);
 	guard->setObjectName("arWheelGuard");
-	guardWheel(guard, body);
+	guardWheel(guard, stack_);
 
 	timer_ = new QTimer(this);
 	timer_->setInterval(1000);
 	connect(timer_, &QTimer::timeout, this, [this] { refreshStatus(true); });
+	meterTimer_ = new QTimer(this); // the voice level meter moves only while its tab is open
+	meterTimer_->setInterval(100);
+	connect(meterTimer_, &QTimer::timeout, this, [this] {
+		if (tabs_->tabText(tabs_->currentIndex()) != "Voice")
+			return;
+		voiceMeter_->setValue((int)(VoiceTrigger::level() * 100.0f));
+	});
 
 	reloadFromConfig();
 	applyMuted();
 }
 
-void SettingsPage::buildStatus(QVBoxLayout *page)
+// Everything most people ever need, in the words they would use.
+void SettingsPage::buildBasics(QVBoxLayout *page)
 {
-	QGroupBox *g = addGroup(page, "Status");
-	statusBox_ = g;
-	auto *v = static_cast<QVBoxLayout *>(g->layout());
-	v->setSpacing(6);
-
-	auto *row1 = new QHBoxLayout;
-	row1->setSpacing(8);
-	lblDot_ = new QLabel;
-	lblDot_->setFixedSize(10, 10);
-	lblState_ = new QLabel;
-	QFont f = lblState_->font();
-	f.setBold(true);
-	lblState_->setFont(f);
-	lblGame_ = mutedLabel(QString(), false);
-	lblRec_ = new QLabel;
-	lblRec_->hide();
-	row1->addWidget(lblDot_, 0, Qt::AlignVCenter);
-	row1->addWidget(lblState_);
-	row1->addWidget(lblGame_, 1);
-	row1->addWidget(lblRec_, 0, Qt::AlignVCenter);
-	v->addLayout(row1);
-
-	lblClip_ = mutedLabel();
-	lblClip_->setTextFormat(Qt::RichText);
-	lblClip_->setTextInteractionFlags(Qt::TextBrowserInteraction);
-	connect(lblClip_, &QLabel::linkActivated, this, [](const QString &) {
-		QString clip = Controller::get().lastClip();
-		if (!clip.isEmpty())
-			QProcess::startDetached("explorer.exe", {"/select,", QDir::toNativeSeparators(clip)});
-	});
-	lblPending_ = new QLabel;
-	lblPending_->setWordWrap(true);
-	lblPending_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-	lblPending_->setStyleSheet(QString("color: %1;").arg(kAmber));
-	lblPending_->hide();
-	v->addWidget(lblClip_);
-	v->addWidget(lblPending_);
-}
-
-void SettingsPage::buildInstantReplay(QVBoxLayout *page)
-{
-	QFormLayout *f = addForm(addGroup(page, "Instant Replay"));
-	cmbScenes_ = new QComboBox;
-	cmbScenes_->addItem("AutoReplay scene (set up automatically)", "plugin");
-	cmbScenes_->addItem("My own scenes", "own");
-	cmbScenes_->setItemData(0, "A scene with a game capture and a display capture that switch automatically",
-				Qt::ToolTipRole);
-	cmbScenes_->setItemData(1, "Record whatever OBS shows, with your own scenes and sources", Qt::ToolTipRole);
-	lblScenesHint_ = mutedLabel("AutoReplay records whatever OBS is showing and leaves your scenes, sources and "
-				    "audio tracks as they are. Games are detected through the Game Capture sources "
-				    "in your scenes, so a game is detected while a scene with its Game Capture is live.",
-				    true);
+	QFormLayout *fr = addForm(addGroup(page, "Instant replay"));
+	QFormLayout *f = addForm(addGroup(page, "What to record"));
 	cmbTrigger_ = new QComboBox;
-	cmbTrigger_->addItem("When OBS starts", "obs_start");
-	cmbTrigger_->addItem("When a game launches", "game_launch");
-	cmbTrigger_->addItem("Manual only", "manual");
+	cmbTrigger_->addItem("As soon as OBS opens", "obs_start");
+	cmbTrigger_->addItem("When I launch a game", "game_launch");
+	cmbTrigger_->addItem("Only when I turn it on", "manual");
 	cmbMode_ = new QComboBox;
-	cmbMode_->addItem("Game and desktop (auto switch)", "game_and_desktop");
-	cmbMode_->addItem("Game only", "game_only");
-	cmbMode_->addItem("Desktop only", "desktop_only");
-	cmbMode_->setItemData(1, "Runs only while a game is hooked", Qt::ToolTipRole);
+	cmbMode_->addItem("My game, or the desktop when no game is running", "game_and_desktop");
+	cmbMode_->addItem("Only games", "game_only");
+	cmbMode_->addItem("Only the desktop", "desktop_only");
 	cmbMonitor_ = new QComboBox;
 	spnSeconds_ = new DurationSpinBox(10, 3600, 30);
-	chkStopExit_ = new QCheckBox("Stop when the game exits");
+	chkStopExit_ = new QCheckBox("Turn off when the game closes");
 	spnGrace_ = newSpin(0, 3600, 1, " s");
-	chkQuick_ = new QCheckBox("Enable quick clip");
-	chkQuick_->setToolTip("A shorter buffer, saved with its own hotkey");
-	spnQuick_ = new DurationSpinBox(5, 600, 5);
-	addRow(f, "Scenes:", cmbScenes_);
-	addRow(f, lblScenesHint_);
-	addRow(f, "Start instant replay:", cmbTrigger_);
-	addRow(f, "Capture mode:", cmbMode_);
-	addRow(f, "Desktop monitor:", cmbMonitor_);
-	addRow(f, "Replay length:", spnSeconds_);
-	// checkbox + its value on one line, the value only while the checkbox is on
-	auto inlineRow = [](QCheckBox *chk, QLabel *lbl, QSpinBox *sp) {
-		auto *w = new QWidget;
-		auto *h = new QHBoxLayout(w);
-		h->setContentsMargins(0, 0, 0, 0);
-		h->setSpacing(8);
-		h->addWidget(chk);
-		h->addSpacing(6);
-		h->addWidget(lbl);
-		h->addWidget(sp);
-		h->addStretch(1);
-		sp->setFixedWidth(140);
-		return w;
-	};
-	lblGraceAfter_ = new QLabel("after");
-	lblQuickLen_ = new QLabel("length");
-	addRow(f, inlineRow(chkStopExit_, lblGraceAfter_, spnGrace_));
-	addRow(f, inlineRow(chkQuick_, lblQuickLen_, spnQuick_));
-
-	connect(chkStopExit_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
-	connect(cmbScenes_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
-	connect(cmbMode_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
-	connect(cmbTrigger_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
-	connect(chkQuick_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
-}
-
-void SettingsPage::buildClips(QVBoxLayout *page)
-{
-	QFormLayout *f = addForm(addGroup(page, "Clips"));
 	edtDir_ = new QLineEdit;
 	auto *btnBrowse = new QPushButton("Browse");
 	auto *btnOpen = new QPushButton("Open");
-	btnOpen->setToolTip("Open the output folder in Explorer");
+	btnOpen->setToolTip("Open the folder in Explorer");
 	auto *wDir = new QWidget;
 	auto *h = new QHBoxLayout(wDir);
 	h->setContentsMargins(0, 0, 0, 0);
 	h->addWidget(edtDir_, 1);
 	h->addWidget(btnBrowse);
 	h->addWidget(btnOpen);
+
+	lblGraceAfter_ = new QLabel("after");
+	auto *wStop = new QWidget; // checkbox + its value on one line, the value only while the checkbox is on
+	auto *hs = new QHBoxLayout(wStop);
+	hs->setContentsMargins(0, 0, 0, 0);
+	hs->setSpacing(8);
+	hs->addWidget(chkStopExit_);
+	hs->addSpacing(6);
+	hs->addWidget(lblGraceAfter_);
+	hs->addWidget(spnGrace_);
+	hs->addStretch(1);
+	spnGrace_->setFixedWidth(140);
+	addRow(fr, "Turn on:", cmbTrigger_);
+	addRow(fr, wStop);
+	addRow(fr, "Clips save the last:", spnSeconds_);
+	addRow(fr, "Save clips in:", wDir);
+	addRow(f, "Record:", cmbMode_);
+	addRow(f, "Monitor:", cmbMonitor_);
+
 	connect(btnBrowse, &QPushButton::clicked, this, [this] {
-		QString d = QFileDialog::getExistingDirectory(this, "Output folder", edtDir_->text());
+		QString d = QFileDialog::getExistingDirectory(this, "Save clips in", edtDir_->text());
 		if (!d.isEmpty()) {
 			edtDir_->setText(QDir::toNativeSeparators(d));
 			markDirty();
@@ -669,8 +636,14 @@ void SettingsPage::buildClips(QVBoxLayout *page)
 	});
 	connect(btnOpen, &QPushButton::clicked, this, [this] { openFolder(edtDir_->text()); });
 	connect(edtDir_, &QLineEdit::textChanged, this, [this] { updateNamingPreview(); });
-	addRow(f, "Output folder:", wDir);
+	connect(chkStopExit_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
+	connect(cmbMode_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
+	connect(cmbTrigger_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
+}
 
+void SettingsPage::buildClips(QVBoxLayout *page)
+{
+	QFormLayout *f = addForm(addGroup(page, "How clips are named"));
 	// clip naming: a preset, plus two pattern fields built from text and token pills
 	cmbNaming_ = new QComboBox;
 	cmbNaming_->setProperty("noDirty", true); // dirty only when a preset actually changes the patterns
@@ -682,13 +655,13 @@ void SettingsPage::buildClips(QVBoxLayout *page)
 	lastTok_ = edtFile_;
 	auto *lblExt = new QLabel(".mp4");
 	lblExt->setProperty("muted", true);
-	lblExt->setToolTip(kExtNote); // replays and clips are always .mp4
+	lblExt->setToolTip(kExtNote);
 	auto *wFile = new QWidget;
 	auto *hf = new QHBoxLayout(wFile);
 	hf->setContentsMargins(0, 0, 0, 0);
 	hf->addWidget(edtFile_, 1);
 	hf->addWidget(lblExt);
-	addRow(f, "Naming:", cmbNaming_);
+	addRow(f, "Style:", cmbNaming_);
 	// up to four subfolder levels, one row each; only as many as needed are shown
 	for (int i = 0; i < SUB_MAX; i++) {
 		edtSub_[i] = new TokenEdit;
@@ -728,7 +701,7 @@ void SettingsPage::buildClips(QVBoxLayout *page)
 	});
 	addRow(f, wAddSub_);
 	addRow(f, "File name:", wFile);
-	QLabel *hint = mutedLabel("Type normal text between values. Click a value to change it, or hover it and press "
+	QLabel *hint = mutedLabel("Type text between values. Click a value to change it; hover it and press "
 				  "× to remove it.", true);
 	QFont hf2 = hint->font();
 	if (hf2.pointSizeF() > 0)
@@ -768,7 +741,7 @@ void SettingsPage::buildClips(QVBoxLayout *page)
 	lblSaves_->setWordWrap(true);
 	lblSaves_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 	lblSaves_->setToolTip(kExtNote);
-	addRow(f, "Saves as:", lblSaves_);
+	addRow(f, "Example:", lblSaves_);
 	lblNameWarn_ = new QLabel;
 	lblNameWarn_->setWordWrap(true);
 	lblNameWarn_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -932,18 +905,14 @@ void SettingsPage::updateNamingPreview()
 	showRow(lblNameWarn_, !w.isEmpty());
 }
 
-void SettingsPage::buildVideo(QVBoxLayout *page, QVBoxLayout *adv)
+void SettingsPage::buildVideo(QVBoxLayout *page)
 {
-	QFormLayout *f = addForm(addGroup(page, "Video"));
-	QFormLayout *fa = addForm(addGroup(adv, "Encoding"));
-	cmbEncoder_ = new QComboBox;
-	for (auto &e : Controller::get().availableEncoders())
-		cmbEncoder_->addItem(e.second, e.first);
+	QFormLayout *f = addForm(addGroup(page, "Picture"));
 	cmbPreset_ = new QComboBox;
-	cmbPreset_->addItem("Balanced", "balanced");
-	cmbPreset_->addItem("High", "high");
-	cmbPreset_->addItem("Ultra", "ultra");
-	cmbPreset_->addItem("Custom", "custom");
+	cmbPreset_->addItem("Balanced: smaller files, uses less memory", "balanced");
+	cmbPreset_->addItem("High: sharp (recommended)", "high");
+	cmbPreset_->addItem("Ultra: large files, uses the most memory", "ultra");
+	cmbPreset_->addItem("Custom: set the details myself", "custom");
 	cmbRate_ = new QComboBox;
 	cmbRate_->addItem("Constant quality (CQP)", "cqp");
 	cmbRate_->addItem("Variable bitrate (VBR)", "vbr");
@@ -964,43 +933,20 @@ void SettingsPage::buildVideo(QVBoxLayout *page, QVBoxLayout *adv)
 	for (const char *p : {"p3", "p4", "p5", "p6", "p7"})
 		cmbNvPreset_->addItem(QString("%1%2").arg(p).arg(QString(p) == "p3" ? " (fastest)" : QString(p) == "p7" ? " (best quality)" : ""), p);
 	cmbScale_ = new QComboBox;
-	cmbScale_->addItem("Canvas resolution", "canvas");
+	cmbScale_->addItem("Same as OBS", "canvas");
 	cmbScale_->addItem("1440p", "1440");
 	cmbScale_->addItem("1080p", "1080");
 	cmbScale_->addItem("720p", "720");
-	auto *btnCanvas = new QPushButton("Match canvas to monitor");
-	cmbFps_ = new QComboBox;
-	cmbFps_->setProperty("noDirty", true);
-	for (int fps : {30, 60, 120, 144})
-		cmbFps_->addItem(QString("%1 fps").arg(fps), fps);
-	cmbFps_->setCurrentIndex(cmbFps_->findData(60));
-	auto *wCanvas = new QWidget;
-	{
-		auto *h = new QHBoxLayout(wCanvas);
-		h->setContentsMargins(0, 0, 0, 0);
-		h->addWidget(btnCanvas);
-		h->addWidget(cmbFps_);
-		h->addStretch(1);
-	}
-	cmbFps_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-	connect(btnCanvas, &QPushButton::clicked, this, [this] {
-		QString err = Controller::get().setCanvasToMonitor(cmbFps_->currentData().toInt());
-		if (!err.isEmpty())
-			QMessageBox::warning(this, "AutoReplay", err);
-	});
-	spnMb_ = newSpin(100, 32000, 100, " MB");
-	spnMb_->setToolTip("Upper limit for the replay buffer in RAM");
-	addRow(f, "Quality:", cmbPreset_);
+	addRow(f, "Picture quality:", cmbPreset_);
 	addRow(f, "Rate control:", cmbRate_);
-	addRow(f, "Quality (CQP):", wQuality_);
+	addRow(f, "Quality level:", wQuality_);
 	addRow(f, "Target bitrate:", spnTarget_);
 	addRow(f, "Max bitrate:", spnMax_);
 	addRow(f, "NVENC preset:", cmbNvPreset_);
-	addRow(fa, "Encoder:", cmbEncoder_);
-	addRow(fa, "Output resolution:", cmbScale_);
+	addRow(f, "Resolution:", cmbScale_);
+	lblMemory_ = mutedLabel(QString(), true);
+	addRow(f, "Memory use:", lblMemory_);
 	connect(cmbScale_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] { updateNamingPreview(); });
-	addRow(fa, "Canvas:", wCanvas);
-	addRow(fa, "Max memory:", spnMb_);
 
 	connect(sldQuality_, &QSlider::valueChanged, this, [this](int) {
 		updateQualityLabel();
@@ -1011,7 +957,6 @@ void SettingsPage::buildVideo(QVBoxLayout *page, QVBoxLayout *adv)
 		syncPresetCombo();
 		updateVisibility();
 	});
-	connect(cmbEncoder_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
 	connect(cmbPreset_, &QComboBox::activated, this, [this](int) {
 		QString p = cmbPreset_->currentData().toString();
 		if (p == "custom") {
@@ -1022,10 +967,9 @@ void SettingsPage::buildVideo(QVBoxLayout *page, QVBoxLayout *adv)
 		}
 		customForced_ = false;
 		int q = p == "balanced" ? 23 : p == "high" ? 20 : 16;
-		QString nv = p == "balanced" ? "p3" : "p4";
 		cmbRate_->setCurrentIndex(cmbRate_->findData("cqp"));
 		sldQuality_->setValue(q);
-		selectCombo(cmbNvPreset_, nv);
+		selectCombo(cmbNvPreset_, "p3");
 		syncPresetCombo();
 		updateVisibility();
 		markDirty();
@@ -1034,28 +978,29 @@ void SettingsPage::buildVideo(QVBoxLayout *page, QVBoxLayout *adv)
 
 void SettingsPage::buildAudio(QVBoxLayout *page)
 {
-	QFormLayout *f = addForm(addGroup(page, "Audio"));
+	buildInputs(page);
+	QFormLayout *f = addForm(addGroup(page, "Tracks"));
 	cmbAudio_ = new QComboBox;
 	for (int b : {128, 160, 192, 256, 320})
 		cmbAudio_->addItem(QString("%1 kbps").arg(b), b);
 	spnTracks_ = newSpin(1, 6, 1, QString());
-	addRow(f, "Audio bitrate:", cmbAudio_);
-	addRow(f, "Audio tracks:", spnTracks_);
+	addRow(f, "Number of tracks:", spnTracks_);
 	for (int i = 0; i < 6; i++) {
 		edtTrack_[i] = new QLineEdit;
 		edtTrack_[i]->setPlaceholderText(QString("Track %1").arg(i + 1));
 		addRow(f, QString("Track %1 name:").arg(i + 1), edtTrack_[i]);
 		connect(edtTrack_[i], &QLineEdit::textChanged, this, [this] { updateTrackUi(); });
 	}
-	addRow(f, mutedLabel("Track 1 is what video players play by default. Extra tracks are for editing."));
+	addHint(f, "Players use track 1. The other tracks are for editing, for example to lower your voice afterwards.");
+	addRow(f, "Bitrate per track:", cmbAudio_);
 	connect(spnTracks_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this] { updateTrackUi(); });
 }
 
 void SettingsPage::buildInputs(QVBoxLayout *page)
 {
-	QGroupBox *g = addGroup(page, "Audio Inputs");
+	QGroupBox *g = addGroup(page, "What is recorded");
 	auto *v = static_cast<QVBoxLayout *>(g->layout());
-	v->addWidget(mutedLabel("Choose which tracks each input is recorded on."));
+	v->addWidget(mutedLabel("Tick a source to record it, and pick the tracks it goes to."));
 	lblInputsOwn_ = mutedLabel("With your own scenes, Desktop (OBS), Mic (OBS) and Game inputs are ignored: the "
 				   "audio sources in your scenes are recorded on the tracks set in OBS's Advanced "
 				   "Audio Properties. Device and application inputs still work.",
@@ -1074,7 +1019,7 @@ void SettingsPage::buildInputs(QVBoxLayout *page)
 		inputsGrid_->addWidget(l, 0, c);
 	}
 	v->addLayout(inputsGrid_);
-	auto *btnAdd = new QPushButton("Add input");
+	auto *btnAdd = new QPushButton("Add a source");
 	v->addWidget(btnAdd, 0, Qt::AlignLeft);
 	connect(btnAdd, &QPushButton::clicked, this, [this] {
 		AudioInput a;
@@ -1087,24 +1032,34 @@ void SettingsPage::buildInputs(QVBoxLayout *page)
 	});
 }
 
-void SettingsPage::buildNotifications(QVBoxLayout *page)
+void SettingsPage::buildAlerts(QVBoxLayout *page)
 {
-	QFormLayout *f = addForm(addGroup(page, "Notifications"));
+	QFormLayout *f = addForm(addGroup(page, "Pop-up"));
+	QFormLayout *fs = addForm(addGroup(page, "Sound"));
 	chkOverlay_ = new QCheckBox("Show a pop-up when a clip is saved");
 	cmbCorner_ = new QComboBox;
 	cmbCorner_->addItem("Top left", 0);
 	cmbCorner_->addItem("Top right", 1);
 	cmbCorner_->addItem("Bottom left", 2);
 	cmbCorner_->addItem("Bottom right", 3);
+	cmbCorner_->addItem("Top centre", 4);
+	cmbCorner_->addItem("Bottom centre", 5);
+	cmbPopup_ = new QComboBox;
+	for (const Overlay::StyleInfo &s : Overlay::kStyles)
+		cmbPopup_->addItem(s.name, QString(s.id));
+	spnPopup_ = new QSpinBox;
+	spnPopup_->setRange(1, 10);
+	spnPopup_->setSuffix(" s");
 
 	// Sound: style combo + preview button
 	cmbSound_ = new QComboBox;
-	cmbSound_->addItem("Chime", "chime");
-	cmbSound_->addItem("Pop", "pop");
+	for (const Sound::Style &s : Sound::kFiles)
+		cmbSound_->addItem(s.name, QString(s.id));
+	cmbSound_->insertSeparator(cmbSound_->count());
+	cmbSound_->addItem("Tick", "tick");
 	cmbSound_->addItem("Windows sound", "system");
 	cmbSound_->addItem("Off", "off");
-	auto *btnPlay = new QPushButton("Play");
-	btnPlay->setToolTip("Preview the sound");
+	auto *btnPlay = new QPushButton("Listen");
 	wSound_ = new QWidget;
 	{
 		auto *h = new QHBoxLayout(wSound_);
@@ -1128,7 +1083,7 @@ void SettingsPage::buildNotifications(QVBoxLayout *page)
 		h->addWidget(sldVolume_, 1);
 		h->addWidget(lblVolume_);
 	}
-	auto *btnTest = new QPushButton("Test notification");
+	auto *btnTest = new QPushButton("Try pop-up and sound");
 	btnTest->setToolTip("Shows the pop-up and plays the sound with the settings above (before Apply)");
 	auto *wTest = new QWidget;
 	{
@@ -1139,35 +1094,42 @@ void SettingsPage::buildNotifications(QVBoxLayout *page)
 	}
 
 	addRow(f, chkOverlay_);
+	addRow(f, "Style:", cmbPopup_);
 	addRow(f, "Position:", cmbCorner_);
-	addRow(f, "Sound:", wSound_);
-	addRow(f, "Volume:", wVolume_);
-	addRow(f, wTest);
+	addRow(f, "Show for:", spnPopup_);
+	addHint(f, "Only you see it: it never shows up in clips or streams.");
+	addRow(fs, "Play:", wSound_);
+	addRow(fs, "Volume:", wVolume_);
+	addRow(fs, wTest);
 
 	connect(chkOverlay_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
 	connect(cmbSound_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
 	connect(sldVolume_, &QSlider::valueChanged, this, [this](int v) { lblVolume_->setText(QString("%1%").arg(v)); });
 	connect(sldVolume_, &QSlider::sliderReleased, this, [this] { previewSound(); });
 	connect(btnPlay, &QPushButton::clicked, this, [this] { previewSound(); });
-	connect(btnTest, &QPushButton::clicked, this, [this] {
-		previewSound();
-		if (!chkOverlay_->isChecked())
-			return;
-		// show the pop-up where the (unsaved) position says, then restore the applied settings
-		Overlay::setEnabled(true);
-		Overlay::setCorner((Overlay::Corner)cmbCorner_->currentData().toInt());
-		Overlay::notify(Overlay::Kind::Clip, "Saved the last 5 min");
-		QTimer::singleShot(4000, [] {
-			const Config &c = Controller::get().config();
-			Overlay::setEnabled(c.overlay_enabled);
-			Overlay::setCorner((Overlay::Corner)qBound(0, c.overlay_corner, 3));
-		});
+	previewEnd_ = new QTimer(this); // after a preview, back to the applied settings
+	previewEnd_->setSingleShot(true);
+	connect(previewEnd_, &QTimer::timeout, this, [] {
+		const Config &c = Controller::get().config();
+		Overlay::setEnabled(c.overlay_enabled);
+		Overlay::setCorner((Overlay::Corner)c.overlay_corner);
+		Overlay::setStyle(Overlay::styleFromId(c.overlay_style));
+		Overlay::setSeconds(c.overlay_seconds);
 	});
+	connect(btnTest, &QPushButton::clicked, this, [this] {
+		previewToast();
+		previewSound();
+	});
+	// choosing something shows or plays it right away
+	connect(cmbCorner_, &QComboBox::activated, this, [this] { previewToast(); });
+	connect(cmbPopup_, &QComboBox::activated, this, [this] { previewToast(); });
+	connect(cmbSound_, &QComboBox::activated, this, [this] { previewSound(); });
 }
 
 void SettingsPage::buildHotkeys(QVBoxLayout *page)
 {
 	QFormLayout *f = addForm(addGroup(page, "Hotkeys"));
+	addHint(f, "Click a box and press the keys. Esc cancels, Backspace clears.");
 	for (int i = 0; i < HK; i++) {
 		auto *e = new HotkeyEdit;
 		hkEdit_[i] = e;
@@ -1184,8 +1146,7 @@ void SettingsPage::buildHotkeys(QVBoxLayout *page)
 		h->addWidget(clr);
 		e->onCaptured = [this, i](const HotkeyCombo &c) { onHotkeyCaptured(i, c); };
 		connect(clr, &QToolButton::clicked, this, [e] { e->setByUser(HotkeyCombo()); });
-		QString name = Controller::hotkeyDesc(i).replace("AutoReplay: ", "");
-		addRow(f, name, hkRow_[i]);
+		addRow(f, kHotkeyNames[i], hkRow_[i]);
 	}
 	lblHkNote_ = mutedLabel(QString(), true);
 	addRow(f, lblHkNote_);
@@ -1200,7 +1161,7 @@ void SettingsPage::onHotkeyCaptured(int idx, const HotkeyCombo &c)
 			if (j != idx && hkEdit_[j]->combo() == c) {
 				hkEdit_[j]->setCombo(HotkeyCombo());
 				note = QString("%1 was taken from \"%2\".")
-					       .arg(Controller::comboText(c), Controller::hotkeyDesc(j).replace("AutoReplay: ", ""));
+					       .arg(Controller::comboText(c), kHotkeyNames[j]);
 			}
 	lblHkNote_->setText(note);
 	showRow(lblHkNote_, !note.isEmpty());
@@ -1209,47 +1170,94 @@ void SettingsPage::onHotkeyCaptured(int idx, const HotkeyCombo &c)
 
 void SettingsPage::buildVoice(QVBoxLayout *page)
 {
-	QFormLayout *f = addForm(addGroup(page, "Voice Trigger"));
-	chkVoice_ = new QCheckBox("Save replay by voice (offline, zero GPU)");
+	QFormLayout *f = addForm(addGroup(page, "Save a clip by voice"));
+	QFormLayout *ft = addForm(addGroup(page, "Try it"));
+	voiceGroups_ = {ft->parentWidget()};
+	chkVoice_ = new QCheckBox("Save a clip when I say a phrase");
+	cmbVoicePhrase_ = new QComboBox;
+	cmbVoicePhrase_->addItem("OBS clip that", kDefaultPhrase);
+	cmbVoicePhrase_->addItem("My own phrase", "custom");
 	edtVoicePhrases_ = new QLineEdit;
-	edtVoicePhrases_->setPlaceholderText("obs clip that, save replay");
-	edtVoicePhrases_->setToolTip("Comma-separated phrases, recognized offline by Windows speech recognition. "
-				     "Phrases of three or more words trigger more reliably than short ones. "
-				     "To say a word as letters, write it in capitals (\"GG\"); \"obs\" is always "
-				     "said as O-B-S.");
-	cmbVoiceSens_ = new QComboBox;
-	cmbVoiceSens_->addItem("Low (fewer misses)", "low");
-	cmbVoiceSens_->addItem("Medium (balanced)", "medium");
-	cmbVoiceSens_->addItem("High (fewer false triggers)", "high");
+	edtVoicePhrases_->setPlaceholderText("save my replay");
+	lblVoiceWarn_ = new QLabel;
+	lblVoiceWarn_->setWordWrap(true);
+	lblVoiceWarn_->setSizePolicy(mutedLabel(QString(), true)->sizePolicy());
+	lblVoiceWarn_->setStyleSheet(QString("color: %1;").arg(kAmber));
 	cmbVoiceMic_ = new QComboBox;
-	cmbVoiceMic_->setToolTip("The microphone the voice trigger listens on. It is separate from OBS's own audio "
-				 "sources.");
-	spnVoiceCooldown_ = newSpin(1, 30, 1, " s");
-	lblVoiceStatus_ = mutedLabel("Off", true);
+	cmbVoiceSens_ = new QComboBox;
+	cmbVoiceSens_->addItem("Normal (recommended)", "normal");
+	cmbVoiceSens_->addItem("It misses me: listen more eagerly", "sensitive");
+	cmbVoiceSens_->addItem("It saves by accident: be stricter", "strict");
 	addRow(f, chkVoice_);
-	addRow(f, "Phrases:", edtVoicePhrases_);
+	addRow(f, "Say:", cmbVoicePhrase_);
+	addRow(f, "Phrase:", edtVoicePhrases_);
+	addRow(f, lblVoiceWarn_);
+	lblVoiceHint_ = addHint(f, "In English, three words or more. Separate several phrases with commas. Write words you "
+				   "spell out in capitals, like GG.");
 	addRow(f, "Microphone:", cmbVoiceMic_);
-	addRow(f, "Sensitivity:", cmbVoiceSens_);
-	addRow(f, "Cooldown:", spnVoiceCooldown_);
-	addRow(f, "Status:", lblVoiceStatus_);
+	addRow(f, "Recognition:", cmbVoiceSens_);
+	addHint(f, "Works offline: nothing you say leaves this PC.");
+
+	voiceMeter_ = new QProgressBar;
+	voiceMeter_->setRange(0, 100);
+	voiceMeter_->setTextVisible(false);
+	voiceMeter_->setFixedHeight(8);
+	auto *meterRow = new QWidget; // keeps the thin bar level with its label
+	auto *hm = new QHBoxLayout(meterRow);
+	hm->setContentsMargins(0, 6, 0, 6);
+	hm->addWidget(voiceMeter_);
+	lblVoiceStatus_ = new QLabel;
+	lblVoiceStatus_->setWordWrap(true);
+	lblVoiceStatus_->setSizePolicy(lblVoiceHint_->sizePolicy());
+	lblVoiceHeard_ = mutedLabel(QString(), true);
+	addRow(ft, "Your voice:", meterRow);
+	addRow(ft, "Status:", lblVoiceStatus_);
+	addRow(ft, "Last heard:", lblVoiceHeard_);
+
 	connect(chkVoice_, &QCheckBox::toggled, this, [this] { updateVisibility(); });
+	connect(cmbVoicePhrase_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
+	connect(cmbVoiceMic_, &QComboBox::currentIndexChanged, this, [this](int) { updateVoiceStatus(); });
+	connect(cmbVoiceSens_, &QComboBox::currentIndexChanged, this, [this](int) { updateVoiceStatus(); });
+	connect(edtVoicePhrases_, &QLineEdit::textChanged, this, [this] { updateVisibility(); });
 }
 
-void SettingsPage::buildAdvanced(QVBoxLayout *page)
+QString SettingsPage::voicePhrases() const
 {
-	QFormLayout *f = addForm(addGroup(page, "Other"));
-	cmbPriority_ = new QComboBox;
-	cmbPriority_->addItem("Normal", "normal");
-	cmbPriority_->addItem("Above normal", "above_normal");
-	cmbPriority_->addItem("High", "high");
-	cmbPriority_->setItemData(2, "High can take CPU time away from your game.", Qt::ToolTipRole);
-	cmbPriority_->setToolTip("High can take CPU time away from your game.");
-	chkSwitch_ = new QCheckBox("Switch to the AutoReplay scene on startup");
-	chkCleanShutdown_ = new QCheckBox("When Windows shuts down, finish recordings and skip OBS's safe mode prompt");
-	chkCleanShutdown_->setToolTip("Windows ends OBS before it can close normally, so OBS reports a crash and offers "
-				      "safe mode on the next start. With this on, AutoReplay saves any recording in "
-				      "progress and tells OBS the shutdown was clean. Real crashes are still reported.");
+	const QString own = edtVoicePhrases_->text().trimmed();
+	return cmbVoicePhrase_->currentData().toString() == "custom" && !own.isEmpty() ? own : QString(kDefaultPhrase);
+}
 
+// One sentence that says what to do next; the engine itself only knows the applied settings.
+void SettingsPage::updateVoiceStatus()
+{
+	Controller &c = Controller::get();
+	const Config &cfg = c.config();
+	const bool applied = cfg.voice_enabled && cfg.voice_phrases.compare(voicePhrases(), Qt::CaseInsensitive) == 0 &&
+			     cfg.voice_mic == cmbVoiceMic_->currentData().toString() &&
+			     cfg.voice_sensitivity == cmbVoiceSens_->currentData().toString();
+	QString text = c.voiceStatus();
+	bool good = false;
+	if (!applied) {
+		text = "Press Apply first, then say your phrase.";
+	} else if (c.voiceListening()) {
+		good = true;
+		text += QString::fromUtf8(c.outputOn() ? ". Say “%1” now. It saves a real clip."
+						       : ". Say “%1” now. Instant replay is off, so nothing is saved.")
+				.arg(c.voicePhrase());
+	}
+	const QString style = good || !applied ? QString() : QString("color: %1;").arg(kAmber);
+	if (lblVoiceStatus_->text() != text)
+		lblVoiceStatus_->setText(text);
+	if (lblVoiceStatus_->styleSheet() != style)
+		lblVoiceStatus_->setStyleSheet(style);
+	const QString heard = c.voiceHeard();
+	const QString last = heard.isEmpty() ? QStringLiteral("Nothing yet") : heard;
+	if (lblVoiceHeard_->text() != last)
+		lblVoiceHeard_->setText(last);
+}
+
+QWidget *SettingsPage::buildExcluded()
+{
 	auto *wEx = new QWidget;
 	auto *vEx = new QVBoxLayout(wEx);
 	vEx->setContentsMargins(0, 0, 0, 0);
@@ -1266,7 +1274,6 @@ void SettingsPage::buildAdvanced(QVBoxLayout *page)
 	rowEx->addWidget(btnRem);
 	rowEx->addStretch(1);
 	vEx->addLayout(rowEx);
-	vEx->addWidget(mutedLabel("Apps in this list are never treated as a game."));
 	connect(btnAdd, &QPushButton::clicked, this, [this] {
 		bool ok = false;
 		QString t = QInputDialog::getText(this, "Add excluded app", "Executable name (e.g. game.exe):",
@@ -1288,13 +1295,76 @@ void SettingsPage::buildAdvanced(QVBoxLayout *page)
 		qDeleteAll(lstExcluded_->selectedItems());
 		markDirty();
 	});
+	return wEx;
+}
 
-	lblPerf_ = mutedLabel("-");
-	addRow(f, "Process priority:", cmbPriority_);
-	addRow(f, chkSwitch_);
-	addRow(f, chkCleanShutdown_);
-	addRow(f, "Excluded apps:", wEx);
-	addRow(f, "Performance:", lblPerf_);
+// Things that are right for almost everybody as they are.
+void SettingsPage::buildAdvanced(QVBoxLayout *page)
+{
+	QFormLayout *fs = addForm(addGroup(page, "Scenes"));
+	QFormLayout *fx = addForm(addGroup(page, "Apps that are not games"));
+	QFormLayout *fe = addForm(addGroup(page, "Encoder and memory"));
+	QFormLayout *fo = addForm(addGroup(page, "OBS and Windows"));
+	cmbScenes_ = new QComboBox;
+	cmbScenes_->addItem("Set up for me", "plugin");
+	cmbScenes_->addItem("Use my own scenes", "own");
+	lblScenesHint_ = mutedLabel("AutoReplay records whatever OBS is showing and leaves your scenes, sources and "
+				    "audio tracks as they are. Games are detected through the Game Capture sources "
+				    "in your scenes, so a game is detected while a scene with its Game Capture is live.",
+				    true);
+	chkSwitch_ = new QCheckBox("Switch to the AutoReplay scene when OBS starts");
+	addRow(fs, "Scenes:", cmbScenes_);
+	addRow(fs, lblScenesHint_);
+	addRow(fs, chkSwitch_);
+	connect(cmbScenes_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
+
+	addHint(fx, "These are recorded as your desktop, even in fullscreen.");
+	addRow(fx, "Apps:", buildExcluded());
+
+	cmbEncoder_ = new QComboBox;
+	for (auto &e : Controller::get().availableEncoders())
+		cmbEncoder_->addItem(e.second, e.first);
+	spnMb_ = newSpin(100, 32000, 100, " MB");
+	auto *btnCanvas = new QPushButton("Match my monitor");
+	cmbFps_ = new QComboBox;
+	cmbFps_->setProperty("noDirty", true);
+	for (int fps : {30, 60, 120, 144})
+		cmbFps_->addItem(QString("%1 fps").arg(fps), fps);
+	cmbFps_->setCurrentIndex(cmbFps_->findData(60));
+	cmbFps_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+	auto *wCanvas = new QWidget;
+	{
+		auto *h = new QHBoxLayout(wCanvas);
+		h->setContentsMargins(0, 0, 0, 0);
+		h->addWidget(btnCanvas);
+		h->addWidget(cmbFps_);
+		h->addStretch(1);
+	}
+	addRow(fe, "Encoder:", cmbEncoder_);
+	addRow(fe, "Memory limit:", spnMb_);
+	addHint(fe, "If a replay needs more memory than this, clips get shorter.");
+	addRow(fe, "OBS canvas:", wCanvas);
+	addHint(fe, "Sets OBS itself to your monitor's resolution at the chosen frame rate, right away.");
+	connect(cmbEncoder_, &QComboBox::currentIndexChanged, this, [this](int) { updateVisibility(); });
+	connect(btnCanvas, &QPushButton::clicked, this, [this] {
+		QString err = Controller::get().setCanvasToMonitor(cmbFps_->currentData().toInt());
+		if (!err.isEmpty())
+			QMessageBox::warning(this, "AutoReplay", err);
+	});
+
+	cmbPriority_ = new QComboBox;
+	cmbPriority_->addItem("Normal", "normal");
+	cmbPriority_->addItem("Above normal (recommended)", "above_normal");
+	cmbPriority_->addItem("High (can slow down your game)", "high");
+	chkCleanShutdown_ = new QCheckBox("Close OBS cleanly when Windows shuts down");
+	lblPerf_ = mutedLabel("-", true);
+	addRow(fo, "OBS priority:", cmbPriority_);
+	addRow(fo, chkCleanShutdown_);
+	addHint(fo, "Stops OBS from offering safe mode the next time it starts.");
+	addRow(fo, "Lost frames:", lblPerf_);
+	auto *version = new QLabel(AR_VERSION);
+	version->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	addRow(fo, "Version:", version);
 }
 
 // ------------------------------------------------------------------ dirty tracking / look
@@ -1422,19 +1492,25 @@ void SettingsPage::updateVisibility()
 	lblGraceAfter_->setVisible(chkStopExit_->isChecked());
 	spnGrace_->setVisible(chkStopExit_->isChecked());
 	showRow(cmbMonitor_, multiMonitor_ && !own && !gameOnly);
-	lblQuickLen_->setVisible(chkQuick_->isChecked());
-	spnQuick_->setVisible(chkQuick_->isChecked());
-	showRow(cmbCorner_, chkOverlay_->isChecked());
+	for (QWidget *w : {(QWidget *)cmbPopup_, (QWidget *)cmbCorner_, (QWidget *)spnPopup_})
+		showRow(w, chkOverlay_->isChecked());
 	const QString snd = cmbSound_->currentData().toString();
-	showRow(wVolume_, snd == "chime" || snd == "pop");
-	showRow(hkRow_[HK_QUICK], chkQuick_->isChecked());
+	showRow(wVolume_, snd != "system" && snd != "off");
 	const bool voiceOn = chkVoice_ && chkVoice_->isChecked();
 	if (edtVoicePhrases_) {
-		showRow(edtVoicePhrases_, voiceOn);
-		showRow(cmbVoiceSens_, voiceOn);
+		const bool own = cmbVoicePhrase_->currentData().toString() == "custom";
+		showRow(cmbVoicePhrase_, voiceOn);
+		showRow(edtVoicePhrases_, voiceOn && own);
+		showRow(lblVoiceHint_, voiceOn && own);
 		showRow(cmbVoiceMic_, voiceOn);
-		showRow(spnVoiceCooldown_, voiceOn);
-		showRow(lblVoiceStatus_, true);
+		showRow(cmbVoiceSens_, voiceOn);
+		for (QWidget *g : voiceGroups_)
+			g->setVisible(voiceOn);
+		const QString text = edtVoicePhrases_->text().trimmed(); // empty falls back to the default phrase
+		const QString warn = text.isEmpty() ? QString() : VoiceTrigger::phraseProblem(text);
+		lblVoiceWarn_->setText(warn.isEmpty() ? warn : QString::fromUtf8("\u26A0 ") + warn);
+		showRow(lblVoiceWarn_, voiceOn && own && !warn.isEmpty());
+		updateVoiceStatus();
 	}
 
 	bool custom = cmbPreset_->currentData().toString() == "custom";
@@ -1452,13 +1528,8 @@ void SettingsPage::syncPresetCombo()
 	QString key = "custom";
 	if (!customForced_ && cmbRate_->currentData().toString() == "cqp") {
 		int q = sldQuality_->value();
-		QString nv = cmbNvPreset_->currentData().toString();
-		if (q == 23 && nv == "p3")
-			key = "balanced";
-		else if (q == 20 && nv == "p4")
-			key = "high";
-		else if (q == 16 && nv == "p4")
-			key = "ultra";
+		if (cmbNvPreset_->currentData().toString() == "p3")
+			key = q == 23 ? "balanced" : q == 20 ? "high" : q == 16 ? "ultra" : "custom";
 	}
 	int i = cmbPreset_->findData(key);
 	if (i >= 0 && i != cmbPreset_->currentIndex()) {
@@ -1521,8 +1592,6 @@ void SettingsPage::reloadFromConfig()
 	}
 	selectCombo(cmbScale_, cfg.output_scale);
 	syncPresetCombo();
-	chkQuick_->setChecked(cfg.quick_enabled);
-	spnQuick_->setValue(cfg.quick_seconds);
 	spnTracks_->setValue(cfg.trackCount());
 	for (int i = 0; i < 6; i++)
 		edtTrack_[i]->setText(i < cfg.track_names.size() ? cfg.track_names[i] : QString());
@@ -1534,13 +1603,17 @@ void SettingsPage::reloadFromConfig()
 	relayoutInputs();
 	updateTrackUi();
 	chkOverlay_->setChecked(cfg.overlay_enabled);
+	selectCombo(cmbPopup_, cfg.overlay_style);
+	spnPopup_->setValue(cfg.overlay_seconds);
 	{
 		int ci = cmbCorner_->findData(cfg.overlay_corner);
 		if (ci >= 0)
 			cmbCorner_->setCurrentIndex(ci);
 	}
 	chkVoice_->setChecked(cfg.voice_enabled);
-	edtVoicePhrases_->setText(cfg.voice_phrases);
+	const bool ownPhrase = cfg.voice_phrases.compare(kDefaultPhrase, Qt::CaseInsensitive) != 0;
+	selectCombo(cmbVoicePhrase_, ownPhrase ? "custom" : kDefaultPhrase);
+	edtVoicePhrases_->setText(ownPhrase ? cfg.voice_phrases : QString());
 	selectCombo(cmbVoiceSens_, cfg.voice_sensitivity);
 	cmbVoiceMic_->clear();
 	cmbVoiceMic_->addItem("Windows default microphone", QString());
@@ -1549,7 +1622,6 @@ void SettingsPage::reloadFromConfig()
 	if (!cfg.voice_mic.isEmpty() && cmbVoiceMic_->findData(cfg.voice_mic) < 0) // unplugged: keep the choice
 		cmbVoiceMic_->addItem("Selected microphone (not connected)", cfg.voice_mic);
 	selectCombo(cmbVoiceMic_, cfg.voice_mic);
-	spnVoiceCooldown_->setValue(cfg.voice_cooldown_sec);
 	selectCombo(cmbPriority_, cfg.process_priority);
 	spnSeconds_->setValue(cfg.replay_seconds);
 	spnMb_->setValue(cfg.replay_max_mb);
@@ -1592,8 +1664,6 @@ Config SettingsPage::collect() const
 	c.output_scale = cmbScale_->currentData().toString();
 	c.name_folder = folderPattern();
 	c.name_file = edtFile_->pattern();
-	c.quick_enabled = chkQuick_->isChecked();
-	c.quick_seconds = spnQuick_->value();
 	c.track_names.clear();
 	for (int i = 0; i < spnTracks_->value(); i++) {
 		QString n = edtTrack_[i]->text().trimmed();
@@ -1602,12 +1672,12 @@ Config SettingsPage::collect() const
 	c.audio_inputs = collectInputs();
 	c.overlay_enabled = chkOverlay_->isChecked();
 	c.overlay_corner = cmbCorner_->currentData().toInt();
+	c.overlay_style = cmbPopup_->currentData().toString();
+	c.overlay_seconds = spnPopup_->value();
 	c.voice_enabled = chkVoice_->isChecked();
-	c.voice_phrases = edtVoicePhrases_->text().trimmed().isEmpty() ? QStringLiteral("obs clip that")
-								       : edtVoicePhrases_->text().trimmed();
+	c.voice_phrases = voicePhrases();
 	c.voice_sensitivity = cmbVoiceSens_->currentData().toString();
 	c.voice_mic = cmbVoiceMic_->currentData().toString();
-	c.voice_cooldown_sec = spnVoiceCooldown_->value();
 	c.process_priority = cmbPriority_->currentData().toString();
 	c.replay_seconds = spnSeconds_->value();
 	c.replay_max_mb = spnMb_->value();
@@ -1634,70 +1704,14 @@ void SettingsPage::applyNow()
 void SettingsPage::refreshStatus(bool fromTick)
 {
 	Controller &c = Controller::get();
-	QString txt, col;
-	switch (c.state()) {
-	case Controller::State::Active:
-		txt = c.quickOn() ? QStringLiteral("Instant Replay ON + quick clip") : QStringLiteral("Instant Replay ON");
-		col = kGreen;
-		break;
-	case Controller::State::Starting:
-		txt = QString::fromUtf8("Instant Replay starting…");
-		col = kAmber;
-		break;
-	case Controller::State::Stopping:
-		txt = QString::fromUtf8("Instant Replay stopping…");
-		col = kAmber;
-		break;
-	case Controller::State::RestartPending:
-		txt = QString::fromUtf8("Instant Replay restarting…");
-		col = kAmber;
-		break;
-	default:
-		txt = QStringLiteral("Instant Replay OFF");
-		col = kGrey;
-		break;
-	}
-	if (lblState_->text() != txt)
-		lblState_->setText(txt);
-	if (col != dotColor_) {
-		dotColor_ = col;
-		lblDot_->setStyleSheet(QString("background: %1; border-radius: 5px;").arg(col));
-	}
-
-	QString chip;
-	if (c.recordingOn() || c.recordingBusy()) {
-		bool on = c.recordingOn();
-		QString t = c.recordingText();
-		if (t.startsWith("Recording "))
-			t = t.mid(10);
-		QString style = QString("QLabel { background: %1; color: white; border-radius: 8px; padding: 1px 8px; font-weight: bold; }")
-					.arg(on ? kRed : kAmber);
-		if (lblRec_->property("sty").toString() != style) {
-			lblRec_->setProperty("sty", style);
-			lblRec_->setStyleSheet(style);
-		}
-		chip = QString::fromUtf8("● REC %1").arg(t);
-	}
-	if (lblRec_->text() != chip)
-		lblRec_->setText(chip);
-	if (lblRec_->isVisible() != !chip.isEmpty())
-		lblRec_->setVisible(!chip.isEmpty());
-
-	const QString gameTxt = QString::fromUtf8("· Capturing: ") + c.currentGameName();
-	if (lblGame_->text() != gameTxt)
-		lblGame_->setText(gameTxt);
-	const QString clip = c.lastClip();
-	if (lblClip_->isVisible() != !clip.isEmpty())
-		lblClip_->setVisible(!clip.isEmpty());
-	if (!clip.isEmpty() && lblClip_->toolTip() != clip) {
-		lblClip_->setText(QString("Last clip: <a href=\"clip\">%1</a>").arg(QFileInfo(clip).fileName().toHtmlEscaped()));
-		lblClip_->setToolTip(clip);
-	}
-	const QString encTip = "Encoder: " + c.encoderName();
-	if (statusBox_->toolTip() != encTip)
-		statusBox_->setToolTip(encTip);
-
-	QString pend = c.pendingNotice();
+	const QString len = DurationSpinBox::describe(c.config().replay_seconds);
+	const int mb = c.replayMegabytes();
+	const QString mem = mb > 0 ? QString("About %2 MB for %1, going by your last clip. Lower quality or shorter clips need "
+					     "less.").arg(len).arg(mb)
+				   : QStringLiteral("The replay is kept in memory, not on disk. Lower quality or shorter clips need less.");
+	if (lblMemory_->text() != mem)
+		lblMemory_->setText(mem);
+	QString pend; // warnings, one per line
 	for (const QString &n : {c.sceneNotice(), c.encoderNotice()})
 		if (!n.isEmpty())
 			pend = pend.isEmpty() ? n : pend + QChar('\n') + n;
@@ -1705,11 +1719,7 @@ void SettingsPage::refreshStatus(bool fromTick)
 		lblPending_->setText(pend);
 	if (lblPending_->isVisible() != !pend.isEmpty())
 		lblPending_->setVisible(!pend.isEmpty());
-	if (lblVoiceStatus_) {
-		const QString vs = c.voiceStatus();
-		if (lblVoiceStatus_->text() != vs)
-			lblVoiceStatus_->setText(vs);
-	}
+	updateVoiceStatus();
 
 	if (!fromTick) // the game name may have changed; the 1 s tick cannot change anything the preview shows
 		updateNamingPreview();
@@ -1717,7 +1727,7 @@ void SettingsPage::refreshStatus(bool fromTick)
 	if (!lastPerfValid_ || snap != lastPerf_) {
 		lastPerf_ = snap;
 		lastPerfValid_ = true;
-		lblPerf_->setText(c.perfLines(snap).join(QString::fromUtf8("   ·   ")));
+		lblPerf_->setText(c.perfLines(snap).join('\n'));
 	}
 }
 
@@ -1728,11 +1738,13 @@ void SettingsPage::showEvent(QShowEvent *e)
 	applyMuted();
 	refreshStatus(); // also refreshes the naming preview
 	timer_->start();
+	meterTimer_->start();
 }
 
 void SettingsPage::hideEvent(QHideEvent *e)
 {
 	timer_->stop();
+	meterTimer_->stop();
 	QWidget::hideEvent(e);
 }
 
@@ -2007,6 +2019,19 @@ QList<AudioInput> SettingsPage::collectInputs() const
 		out << a;
 	}
 	return out;
+}
+
+// The pop-up as the (not yet applied) settings on the page describe it.
+void SettingsPage::previewToast()
+{
+	if (!chkOverlay_->isChecked())
+		return;
+	Overlay::setEnabled(true);
+	Overlay::setCorner((Overlay::Corner)cmbCorner_->currentData().toInt());
+	Overlay::setStyle(Overlay::styleFromId(cmbPopup_->currentData().toString()));
+	Overlay::setSeconds(spnPopup_->value());
+	Controller::get().showClipPopup("Game name", spnSeconds_->value());
+	previewEnd_->start(spnPopup_->value() * 1000 + 1000);
 }
 
 void SettingsPage::previewSound()

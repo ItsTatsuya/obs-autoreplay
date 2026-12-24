@@ -1,5 +1,5 @@
-# Creates .deps/ (git-ignored): OBS headers, import libs generated from the installed OBS, and
-# the prebuilt Qt that OBS itself is built with. Run once (and again after an OBS major update).
+# Creates .deps/ (git-ignored): OBS headers, import libs generated from the installed OBS, the
+# prebuilt Qt that OBS itself is built with, and the speech runtime and model of the voice trigger. Run once (and again after an OBS major update).
 param(
     [string]$ObsVersion = "33.0.3",        # must match the installed OBS
     [string]$DepsVersion = "2026-10-23",   # obs-deps release used by that OBS version (CMakePresets.json)
@@ -45,4 +45,33 @@ $tmp = Join-Path $env:TEMP "obs-autoreplay-genlibs.cmd"
 Set-Content $tmp $genlibs -Encoding ASCII
 cmd /c $tmp
 if ($LASTEXITCODE -ne 0) { throw "import lib generation failed" }
+# 4. Voice trigger: sherpa-onnx (static libraries, includes ONNX Runtime) and its English keyword model
+function Get-Checked([string]$Url, [string]$Sha256, [string]$Out) {
+    if (-not (Test-Path $Out)) { Invoke-WebRequest $Url -OutFile $Out }
+    if ((Get-FileHash $Out -Algorithm SHA256).Hash -ne $Sha256) { throw "Wrong checksum: $Out (delete it and try again)" }
+}
+$dl = "$deps\download"
+$sherpa = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
+$sherpaVersion = "2.0.4"
+$tar = "$env:SystemRoot\System32\tar.exe" # not Git's GNU tar, which takes C: for a host name
+New-Item -ItemType Directory -Force $dl, "$deps\sherpa\lib", "$deps\voice-model" | Out-Null
+if (-not (Test-Path "$deps\sherpa\lib\sherpa-onnx-c-api.lib")) {
+    $name = "sherpa-onnx-v$sherpaVersion-win-x64-static-MD-Release-no-tts-lib"
+    Get-Checked "$sherpa/v$sherpaVersion/$name.tar.bz2" "bac9be48d35c8e439d543cee2263fcd370c6feb3a1e0454aa1407b6991d9ece3" "$dl\$name.tar.bz2"
+    & $tar -xf "$dl\$name.tar.bz2" -C $dl
+    if ($LASTEXITCODE -ne 0) { throw "could not unpack $name" }
+    Get-ChildItem "$dl\$name" -Recurse -Filter *.lib | Copy-Item -Destination "$deps\sherpa\lib"
+}
+Get-Checked "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v$sherpaVersion/sherpa-onnx/c-api/c-api.h" "584fab7e0a2e5efc2655fcf181f5949bf2fb506fbec0994c042cdf57b3ed277b" "$deps\sherpa\c-api.h"
+if (-not (Test-Path "$deps\voice-model\joiner.onnx")) {
+    $name = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+    Get-Checked "$sherpa/kws-models/$name.tar.bz2" "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a" "$dl\$name.tar.bz2"
+    & $tar -xf "$dl\$name.tar.bz2" -C $dl
+    if ($LASTEXITCODE -ne 0) { throw "could not unpack $name" }
+    $part = "epoch-12-avg-2-chunk-16-left-64"
+    Copy-Item "$dl\$name\encoder-$part.int8.onnx" "$deps\voice-model\encoder.onnx"
+    Copy-Item "$dl\$name\decoder-$part.onnx" "$deps\voice-model\decoder.onnx"
+    Copy-Item "$dl\$name\tokens.txt" "$deps\voice-model\tokens.txt"
+    Copy-Item "$dl\$name\joiner-$part.int8.onnx" "$deps\voice-model\joiner.onnx"
+}
 Write-Host "Dependencies ready in $deps"

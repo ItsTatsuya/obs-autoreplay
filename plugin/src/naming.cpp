@@ -19,7 +19,7 @@ struct TokenInfo {
 
 const TokenInfo kTokens[] = {
 	{"game", "Game", true},
-	{"type", "Replay / Clip", true},
+	{"type", "The word Replay", true},
 	{"YYYY", "Year", false},
 	{"MM", "Month", false},
 	{"DD", "Day", false},
@@ -454,7 +454,7 @@ bool hasCaseOption(const QString &key)
 
 QStringList mainTokens()
 {
-	return {"game", "type", "YYYY", "MM", "DD", "HH", "mm", "ss"};
+	return {"game", "YYYY", "MM", "DD", "HH", "mm", "ss"};
 }
 
 QStringList moreTokens()
@@ -470,7 +470,7 @@ QString tokenTitle(const QString &key)
 
 QString pillLabel(const QString &key, const QString &mod)
 {
-	QString t = key == "type" ? QString("Replay/Clip") : tokenTitle(key);
+	QString t = key == "type" ? QString("Replay") : tokenTitle(key);
 	if (mod == "lower")
 		return t.toLower();
 	if (mod == "upper")

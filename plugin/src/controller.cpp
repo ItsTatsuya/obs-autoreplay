@@ -1,6 +1,7 @@
 #include "controller.hpp"
 #include "settings_page.hpp"
 #include "sound.hpp"
+#include "frame_grab.hpp"
 #include "overlay.hpp"
 #include "dock.hpp"
 #include "hotkey_hook.hpp"
@@ -8,6 +9,7 @@
 #include "session_end.hpp"
 #include "quality_map.hpp"
 #include <cmath>
+#include <utility>
 #include <QDateTime>
 #include <QDir>
 #include <QAction>
@@ -27,8 +29,6 @@
 #include <util/config-file.h>
 #include <util/windows/window-helpers.h>
 #include <windows.h>
-
-static void showSavedInStatusBar(const char *what, const QString &path);
 
 // Off-UI-thread file moves; shutdown waits for it so no task runs while the module unloads.
 static QThreadPool &filePool()
@@ -96,7 +96,6 @@ static void recordedSize(const obs_video_info &ovi, const QString &scale, int *w
 
 struct SigCtx {
 	int gen;
-	int slot;
 	obs_output_t *out;
 };
 
@@ -112,16 +111,10 @@ struct HotkeyDef {
 	const char *key;
 	const char *def;
 };
-const HotkeyDef HOTKEYS[5] = {
+const HotkeyDef HOTKEYS[Controller::kHotkeys] = {
 	{"autoreplay.save", "AutoReplay: Save replay", "hk_save", "{\"bindings\":[{\"key\":\"OBS_KEY_F10\",\"alt\":true}]}"},
 	{"autoreplay.toggle_buffer", "AutoReplay: Toggle instant replay", "hk_toggle",
 	 "{\"bindings\":[{\"key\":\"OBS_KEY_F10\",\"alt\":true,\"shift\":true}]}"},
-	{"autoreplay.toggle_record", "AutoReplay: Toggle recording", "hk_record",
-	 "{\"bindings\":[{\"key\":\"OBS_KEY_F9\",\"alt\":true}]}"},
-	{"autoreplay.save_quick", "AutoReplay: Save quick clip", "hk_quick",
-	 "{\"bindings\":[{\"key\":\"OBS_KEY_F8\",\"alt\":true}]}"},
-	{"autoreplay.screenshot", "AutoReplay: Take screenshot", "hk_screenshot",
-	 "{\"bindings\":[{\"key\":\"OBS_KEY_F1\",\"alt\":true}]}"},
 };
 
 
@@ -147,15 +140,6 @@ bool encoderRegistered(const char *id)
 	const char *eid;
 	for (size_t i = 0; obs_enum_encoder_types(i, &eid); i++)
 		if (strcmp(eid, id) == 0)
-			return true;
-	return false;
-}
-
-bool outputRegistered(const char *id)
-{
-	const char *oid;
-	for (size_t i = 0; obs_enum_output_types(i, &oid); i++)
-		if (strcmp(oid, id) == 0)
 			return true;
 	return false;
 }
@@ -387,17 +371,15 @@ void Controller::init()
 	saved_hotkeys_ = d;
 	grace_timer_.setSingleShot(true);
 	QObject::connect(&grace_timer_, &QTimer::timeout, [this] { graceElapsed(); });
-	for (int i = 0; i < S_COUNT; i++) {
-		wd_[i].setSingleShot(true);
-		QObject::connect(&wd_[i], &QTimer::timeout, [this, i] {
-			if (slots_[i].st == State::Stopping) {
-				ar_warn("output %d did not stop in time, forcing", i);
-				if (slots_[i].out)
-					obs_output_force_stop(slots_[i].out);
-				onOutputStopped(i, slots_[i].gen, 0, "forced stop (timeout)");
-			}
-		});
-	}
+	stop_timer_.setSingleShot(true);
+	QObject::connect(&stop_timer_, &QTimer::timeout, [this] {
+		if (replay_.st == State::Stopping) {
+			ar_warn("the replay did not stop in time, forcing");
+			if (replay_.out)
+				obs_output_force_stop(replay_.out);
+			onOutputStopped(replay_.gen, 0, "forced stop (timeout)");
+		}
+	});
 	applySystemSettings();
 	ar_log("config loaded: trigger=%s mode=%s encoder=%s dir=%s", U8(cfg_.start_trigger), U8(cfg_.capture_mode),
 	       U8(cfg_.encoder), U8(cfg_.output_dir));
@@ -426,6 +408,15 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 		loaded_ = true;
 		Overlay::init();
+		if (char *dir = obs_module_file("sounds")) {
+			Sound::setFolder(QString::fromUtf8(dir));
+			bfree(dir);
+		}
+		save_timer_.setSingleShot(true);
+		save_timer_.setInterval(30000);
+		QObject::connect(&save_timer_, &QTimer::timeout, &save_timer_, [this] {
+			fail("Replay not saved", "Check the disk");
+		});
 		overlay_ready_ = true;
 		applySystemSettings();
 		registerHotkeys();
@@ -433,7 +424,7 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 		SessionEnd::start(
 			[] {
 				Controller &c = Controller::get();
-				return c.config().clean_windows_shutdown && (c.recordingOn() || obs_frontend_recording_active());
+				return c.config().clean_windows_shutdown && obs_frontend_recording_active();
 			},
 			[] { Controller::get().onWindowsSessionEnd(); });
 		setup();
@@ -449,9 +440,6 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 		teardownScene();
 		clearAuxSources();
 		break;
-	case OBS_FRONTEND_EVENT_SCREENSHOT_TAKEN:
-		onScreenshotTaken();
-		break;
 	case OBS_FRONTEND_EVENT_EXIT:
 		shutdown();
 		break;
@@ -460,31 +448,25 @@ void Controller::onFrontendEvent(enum obs_frontend_event ev)
 	}
 }
 
-// Windows is shutting down / restarting / signing out and will end OBS without a normal exit: finish the
-// recordings now, and clear OBS's run marker so the next start does not offer safe mode.
+// Windows is shutting down / restarting / signing out and will end OBS without a normal exit: let OBS finish its own
+// recording if one is running, and clear OBS's run marker so the next start does not offer safe mode.
 void Controller::onWindowsSessionEnd()
 {
 	if (shut_ || !cfg_.clean_windows_shutdown)
 		return;
-	ar_log("Windows is shutting down: finishing recordings");
+	ar_log("Windows is shutting down");
 	persist();
-	obs_output_t *own = recordingOn() ? slots_[S_REC].out : nullptr;
-	if (own)
-		obs_output_stop(own);
-	obs_output_t *obsRec = obs_frontend_recording_active() ? obs_frontend_get_recording_output() : nullptr;
-	if (obsRec)
+	obs_output_t *rec = obs_frontend_recording_active() ? obs_frontend_get_recording_output() : nullptr;
+	if (rec) {
 		obs_frontend_recording_stop();
-	// Windows lists OBS as "Finishing the recording" meanwhile; the user can still choose to shut down anyway
-	const ULONGLONG deadline = GetTickCount64() + 15000;
-	while (GetTickCount64() < deadline &&
-	       ((own && obs_output_active(own)) || (obsRec && obs_output_active(obsRec))))
-		Sleep(50);
-	const bool done = !(own && obs_output_active(own)) && !(obsRec && obs_output_active(obsRec));
-	if (obsRec)
-		obs_output_release(obsRec);
-	const int markers = SessionEnd::clearRunMarkers();
-	ar_log("Windows shutdown: recordings %s; cleared %d OBS run marker(s)", done ? "finished" : "still finishing",
-	       markers);
+		// Windows lists OBS as "Finishing the recording" meanwhile; the user can still choose to shut down anyway
+		const ULONGLONG deadline = GetTickCount64() + 15000;
+		while (GetTickCount64() < deadline && obs_output_active(rec))
+			Sleep(50);
+		ar_log("OBS recording %s", obs_output_active(rec) ? "still finishing" : "finished");
+		obs_output_release(rec);
+	}
+	ar_log("cleared %d OBS run marker(s)", SessionEnd::clearRunMarkers());
 }
 
 void Controller::shutdown()
@@ -493,7 +475,7 @@ void Controller::shutdown()
 		return;
 	shut_ = true;
 	g_shutdown = true;
-	filePool().waitForDone(10000); // a screenshot still being copied across drives
+	filePool().waitForDone(10000); // a clip still being copied across drives
 	if (dock_registered_) {
 		obs_frontend_remove_dock("obs-autoreplay-dock");
 		dock_registered_ = false;
@@ -503,8 +485,7 @@ void Controller::shutdown()
 	SessionEnd::stop();
 	grace_timer_.stop();
 	HotkeyHook::stop();
-	for (int i = 0; i < S_COUNT; i++)
-		wd_[i].stop();
+	stop_timer_.stop();
 	persist();
 	if (injector_) {
 		qApp->removeEventFilter(injector_);
@@ -515,17 +496,11 @@ void Controller::shutdown()
 	clearAuxSources();
 	VoiceTrigger::stop(true);
 	logPerf("shutdown");
-	// Finalize a running recording gracefully (bounded wait), then force-stop everything else.
-	if (slots_[S_REC].out && obs_output_active(slots_[S_REC].out)) {
-		obs_output_stop(slots_[S_REC].out);
-		for (int n = 0; n < 100 && obs_output_active(slots_[S_REC].out); n++)
-			Sleep(50);
-	}
-	for (int i = 0; i < S_COUNT; i++) {
-		if (slots_[i].out && obs_output_active(slots_[i].out))
-			obs_output_force_stop(slots_[i].out);
-		destroySlot(i);
-	}
+	if (replay_.out && obs_output_active(replay_.out))
+		obs_output_force_stop(replay_.out);
+	destroyOutput();
+	save_timer_.stop();
+	FrameGrab::stop();
 	Overlay::shutdown();
 	if (saved_hotkeys_) {
 		obs_data_release(saved_hotkeys_);
@@ -541,7 +516,7 @@ void Controller::registerHotkeys()
 	if (hotkeys_registered_)
 		return;
 	hotkeys_registered_ = true;
-	for (int i = 0; i < 5; i++) {
+	for (int i = 0; i < kHotkeys; i++) {
 		hk_ids_[i] = obs_hotkey_register_frontend(
 			HOTKEYS[i].id, HOTKEYS[i].desc,
 			[](void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
@@ -614,7 +589,7 @@ void Controller::syncHotkeyHook()
 
 void Controller::onHotkey(int idx, const char *why)
 {
-	if (shut_ || idx < 0 || idx >= 5)
+	if (shut_ || idx < 0 || idx >= kHotkeys)
 		return;
 	if (hk_suspend_depth_ > 0) {
 		ar_log("%s: %s ignored (capturing hotkey in Settings)", why, HOTKEYS[idx].id);
@@ -624,62 +599,63 @@ void Controller::onHotkey(int idx, const char *why)
 	if (hk_last_ms_[idx] && now - hk_last_ms_[idx] < 250)
 		return; // dedupe between OBS's polling hotkey thread and the low-latency LL keyboard hook
 	hk_last_ms_[idx] = now;
-	switch (idx) {
-	case 0:
+	if (idx == 0)
 		saveReplay(why);
-		break;
-	case 1:
+	else
 		toggleBuffer(why);
-		break;
-	case 2:
-		toggleRecording();
-		break;
-	case 3:
-		saveQuick(why);
-		break;
-	default:
-		takeScreenshot();
-		break;
-	}
+
 }
 
 void Controller::applyVoiceSettings()
 {
-	VoiceTrigger::Options opts;
-	opts.enabled = cfg_.voice_enabled;
-	opts.phrases = cfg_.voice_phrases;
-	// real "obs clip that" attempts score about 0.55-0.8 (TTS ~0.9); talk that only resembles it is mostly
-	// rejected by the engine itself
-	opts.min_confidence = cfg_.voice_sensitivity == "low"    ? 0.40f
-			      : cfg_.voice_sensitivity == "high" ? 0.65f
-								 : 0.50f;
-	opts.mic_id = cfg_.voice_mic;
-	opts.cooldown_sec = qBound(1, cfg_.voice_cooldown_sec, 30);
 	if (!loaded_ || shut_)
 		return;
-	if (!opts.enabled) { // stays off without creating a thread
+	if (!cfg_.voice_enabled) { // stays off without creating a thread
 		VoiceTrigger::stop();
 		return;
 	}
+	VoiceTrigger::Options opts;
+	opts.enabled = true;
+	opts.phrases = cfg_.voice_phrases;
+	opts.sensitivity = cfg_.voice_sensitivity == "strict"      ? VoiceTrigger::Sensitivity::Strict
+			   : cfg_.voice_sensitivity == "sensitive" ? VoiceTrigger::Sensitivity::Sensitive
+								   : VoiceTrigger::Sensitivity::Normal;
+	opts.mic_id = cfg_.voice_mic;
+	opts.cooldown_sec = qBound(1, cfg_.voice_cooldown_sec, 30);
+	if (char *dir = obs_module_file("voice")) {
+		opts.model_dir = QString::fromUtf8(dir);
+		bfree(dir);
+	}
+	auto heard = [](const QString &phrase, const QString &ignoredWhy) {
+		post_ui([phrase, ignoredWhy] {
+			Controller &c = Controller::get();
+			c.voice_heard_ = phrase;
+			c.voice_heard_time_ = time(nullptr);
+			c.voice_heard_saved_ = ignoredWhy.isEmpty();
+			if (ignoredWhy.isEmpty()) {
+				ar_log("voice trigger heard \"%s\"", U8(phrase));
+				c.saveReplay("voice");
+			} else {
+				ar_log("voice trigger heard \"%s\" but did not save: %s", U8(phrase), U8(ignoredWhy));
+			}
+			c.notifyStatus();
+		});
+	};
 	VoiceTrigger::start(
-		opts,
-		[](const QString &phrase, float conf) {
-			post_ui([phrase, conf] {
-				ar_log("voice trigger matched \"%s\" (conf=%.2f)", U8(phrase), conf);
-				Controller::get().saveReplay("voice");
-			});
-		},
+		opts, [heard](const QString &phrase) { heard(phrase, QString()); },
 		[](const QString &status) {
 			post_ui([status] {
 				ar_log("voice trigger status: %s", U8(status));
 				Controller::get().notifyStatus();
 			});
 		},
-		[](const QString &phrase, float conf, const QString &why) {
-			post_ui([phrase, conf, why] {
-				ar_log("voice trigger heard \"%s\" (conf=%.2f) but did not save: %s", U8(phrase), conf, U8(why));
-			});
-		});
+		heard);
+}
+
+QString Controller::voicePhrase() const
+{
+	const QString first = cfg_.voice_phrases.section(',', 0, 0).trimmed();
+	return first.compare(QLatin1String("obs clip that"), Qt::CaseInsensitive) == 0 ? QStringLiteral("OBS clip that") : first;
 }
 
 QString Controller::voiceStatus() const
@@ -687,11 +663,51 @@ QString Controller::voiceStatus() const
 	return VoiceTrigger::statusText();
 }
 
+QString Controller::voiceHeard() const
+{
+	if (voice_heard_.isEmpty())
+		return QString();
+	return QString("\u201c%1\u201d at %2%3")
+		.arg(voice_heard_, QDateTime::fromSecsSinceEpoch(voice_heard_time_).toString("HH:mm:ss"),
+		     voice_heard_saved_ ? QString() : QStringLiteral(" (ignored, too soon after the last one)"));
+}
+
+int Controller::bufferedSeconds() const
+{
+	const Output &m = replay_;
+	if (m.st != State::Active || !m.started)
+		return 0;
+	return (int)qBound<qint64>(0, (qint64)(time(nullptr) - m.started), (qint64)cfg_.replay_seconds);
+}
+
+int Controller::replayMegabytes() const
+{
+	return (int)qMin(clip_bytes_per_sec_ * cfg_.replay_seconds / 1e6, (double)cfg_.replay_max_mb);
+}
+
+QString Controller::lastProblem() const
+{
+	return time(nullptr) - problem_time_ < 60 ? problem_ : QString();
+}
+
+qint64 Controller::freeDiskBytes() const
+{
+	if (cfg_.output_dir.startsWith("\\\\"))
+		return -2; // asking a network share could block the UI
+	ULARGE_INTEGER avail = {};
+	QString dir = cfg_.output_dir; // the folder itself may not exist yet: ask its drive then
+	if (GetDiskFreeSpaceExW((LPCWSTR)dir.utf16(), &avail, nullptr, nullptr) ||
+	    GetDiskFreeSpaceExW((LPCWSTR)(dir = dir.left(3)).utf16(), &avail, nullptr, nullptr))
+		return (qint64)avail.QuadPart;
+	return -1;
+}
+
+
 void Controller::persist()
 {
 	obs_data_t *d = obs_data_create();
 	storeConfig(cfg_, d);
-	for (int i = 0; i < 5; i++) {
+	for (int i = 0; i < kHotkeys; i++) {
 		if (hk_ids_[i] == OBS_INVALID_HOTKEY_ID)
 			continue;
 		obs_data_array_t *arr = obs_hotkey_save(hk_ids_[i]);
@@ -713,7 +729,7 @@ void Controller::persist()
 HotkeyCombo Controller::hotkeyCombo(int idx) const
 {
 	HotkeyCombo c;
-	if (idx < 0 || idx >= 5 || hk_ids_[idx] == OBS_INVALID_HOTKEY_ID)
+	if (idx < 0 || idx >= kHotkeys || hk_ids_[idx] == OBS_INVALID_HOTKEY_ID)
 		return c;
 	obs_data_array_t *arr = obs_hotkey_save(hk_ids_[idx]);
 	if (!arr)
@@ -736,7 +752,7 @@ HotkeyCombo Controller::hotkeyCombo(int idx) const
 
 void Controller::setHotkeyCombo(int idx, const HotkeyCombo &c)
 {
-	if (idx < 0 || idx >= 5 || hk_ids_[idx] == OBS_INVALID_HOTKEY_ID)
+	if (idx < 0 || idx >= kHotkeys || hk_ids_[idx] == OBS_INVALID_HOTKEY_ID)
 		return;
 	obs_data_array_t *arr = obs_data_array_create();
 	if (!c.isEmpty()) {
@@ -766,7 +782,7 @@ void Controller::hotkeysMayHaveChanged()
 
 QString Controller::hotkeyText(int idx) const
 {
-	if (idx < 0 || idx >= 5)
+	if (idx < 0 || idx >= kHotkeys)
 		return QString();
 	if (!hk_text_valid_[idx]) {
 		hk_text_[idx] = comboText(hotkeyCombo(idx));
@@ -1033,7 +1049,7 @@ QString Controller::encoderNotice() const
 	for (const Cand &c : ENCODERS)
 		if (eff == c.id)
 			name = QString::fromUtf8(c.name);
-	QString msg = QString("Your selected encoder isn't available; recording with %1 instead.").arg(name);
+	QString msg = QString("Your selected encoder isn't available; using %1 instead.").arg(name);
 	if (eff == "obs_x264")
 		msg += " x264 uses the CPU and may affect game performance.";
 	return msg;
@@ -1061,19 +1077,17 @@ QString Controller::encoderName() const
 
 void Controller::outStartCb(void *data, calldata_t *)
 {
-	SigCtx *c = static_cast<SigCtx *>(data);
-	int s = c->slot, g = c->gen;
-	post_ui([s, g] { Controller::get().onOutputStarted(s, g); });
+	const int g = static_cast<SigCtx *>(data)->gen;
+	post_ui([g] { Controller::get().onOutputStarted(g); });
 }
 
 void Controller::outStopCb(void *data, calldata_t *cd)
 {
-	SigCtx *c = static_cast<SigCtx *>(data);
-	int s = c->slot, g = c->gen;
+	const int g = static_cast<SigCtx *>(data)->gen;
 	int code = (int)calldata_int(cd, "code");
 	const char *e = calldata_string(cd, "last_error");
 	QString err = QString::fromUtf8(e ? e : "");
-	post_ui([s, g, code, err] { Controller::get().onOutputStopped(s, g, code, err); });
+	post_ui([g, code, err] { Controller::get().onOutputStopped(g, code, err); });
 }
 
 void Controller::outSavedCb(void *data, calldata_t *)
@@ -1089,19 +1103,18 @@ void Controller::outSavedCb(void *data, calldata_t *)
 			path = QString::fromUtf8(p);
 	}
 	calldata_free(&pcd);
-	int s = ctx->slot;
-	post_ui([s, path] { Controller::get().onReplaySaved(s, path); });
+	post_ui([path] { Controller::get().onReplaySaved(path); });
 }
 
 Controller::State Controller::state() const
 {
-	State s = slots_[S_MAIN].st;
+	State s = replay_.st;
 	if (s == State::Stopping && restart_after_stop_)
 		return State::RestartPending;
 	return s;
 }
 
-// Track title shown in players: both the ffmpeg muxer and mp4_output use the audio encoder's name.
+// Track title shown in players: the muxer uses the audio encoder's name.
 QString Controller::trackTitle(int t) const
 {
 	QString n = t < cfg_.track_names.size() ? cfg_.track_names[t].trimmed() : QString();
@@ -1110,16 +1123,22 @@ QString Controller::trackTitle(int t) const
 
 void Controller::fail(const QString &title, const QString &detail)
 {
-	// Errors only play the error sound: the on-screen toast is reserved for "saved".
+	// Errors only play the error sound, unless the pop-up already said "Replay saved".
+	if (save_timer_.isActive()) {
+		save_timer_.stop();
+		Overlay::notify(Overlay::Kind::Error, title, detail);
+	}
 	Sound::play(cfg_.notify_sound, cfg_.notify_volume, false);
 	ar_warn("%s%s%s", U8(title), detail.isEmpty() ? "" : ": ", U8(detail));
+	problem_ = detail.isEmpty() ? title : title + ": " + detail;
+	problem_time_ = time(nullptr);
+	notifyStatus();
 }
 
-Naming::NameContext Controller::nameContext(const QString &type, const QString &game, const QDateTime &when,
-					     int lenSec, const QString &scale) const
+Naming::NameContext Controller::nameContext(const QString &game, const QDateTime &when, int lenSec, const QString &scale) const
 {
 	Naming::NameContext c;
-	c.type = type;
+	c.type = "Replay";
 	c.game = game;
 	c.when = when;
 	c.lenSec = lenSec;
@@ -1137,34 +1156,10 @@ Naming::NameContext Controller::previewNameContext(const QString &scale) const
 	QString game = gameActive() ? hooked_.friendly
 		       : !last_game_.isEmpty() ? last_game_
 					       : QStringLiteral("Deadlock");
-	return nameContext("Replay", game, QDateTime::currentDateTime(), cfg_.replay_seconds, scale);
+	return nameContext(game, QDateTime::currentDateTime(), cfg_.replay_seconds, scale);
 }
 
-// Path for a file under the output folder, following the naming patterns. With `unique` the folders are
-// created and a free name is picked.
-QString Controller::libraryPath(const Naming::Patterns &p, const Naming::NameContext &ctx, const QString &ext,
-				bool unique) const
-{
-	Naming::Result r = Naming::expand(p.folder, p.file, ctx);
-	QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
-	for (const QString &f : r.folders)
-		dir += "/" + f;
-	if (!unique)
-		return QDir::toNativeSeparators(dir + "/" + r.file + "." + ext);
-	if (!QDir().mkpath(dir))
-		ar_warn("could not create folder %s", U8(QDir::toNativeSeparators(dir)));
-	return uniquePath(dir, r.file, ext);
-}
-
-QString Controller::uniquePath(const QString &dir, const QString &base, const QString &ext) const
-{
-	QString target = dir + "/" + base + "." + ext;
-	for (int i = 2; QFileInfo::exists(target); i++)
-		target = dir + "/" + base + " (" + QString::number(i) + ")." + ext;
-	return QDir::toNativeSeparators(target);
-}
-
-// Shared encoders: created when the first output starts, released when the last one is gone.
+// Created when the replay starts, released when it is gone.
 bool Controller::ensureEncoders()
 {
 	if (venc_)
@@ -1173,7 +1168,7 @@ bool Controller::ensureEncoders()
 	QString eid = effectiveEncoder();
 	int tracks = trackCount();
 	enc_tracks_ = tracks;
-	ar_log("creating shared encoders (encoder=%s rate=%s q=%d (cqp %d) %d/%d Mbps preset=%s scale=%s audio=%dk x%d)",
+	ar_log("creating encoders (encoder=%s rate=%s q=%d (cqp %d) %d/%d Mbps preset=%s scale=%s audio=%dk x%d)",
 	       U8(eid), U8(cfg_.rate_mode), cfg_.quality,
 	       eid.startsWith("obs_nvenc") ? QualityMap::nvencCqp(eid, cfg_.quality) : cfg_.quality, cfg_.target_mbps, cfg_.max_mbps, U8(cfg_.nvenc_preset),
 	       U8(cfg_.output_scale), cfg_.audio_bitrate, tracks);
@@ -1218,9 +1213,8 @@ bool Controller::ensureEncoders()
 
 void Controller::releaseEncodersIfIdle()
 {
-	for (int i = 0; i < S_COUNT; i++)
-		if (slots_[i].out)
-			return;
+	if (replay_.out)
+		return;
 	for (int t = 0; t < 6; t++)
 		if (aenc_[t]) {
 			obs_encoder_release(aenc_[t]);
@@ -1230,85 +1224,69 @@ void Controller::releaseEncodersIfIdle()
 	if (venc_) {
 		obs_encoder_release(venc_);
 		venc_ = nullptr;
-		ar_log("shared encoders released");
+		ar_log("encoders released");
 	}
 }
 
-bool Controller::createAndStart(int i, const QString &why)
+bool Controller::createAndStart(const QString &why)
 {
-	OutSlot &sl = slots_[i];
-	static const char *LABEL[] = {"instant replay", "quick clip", "recording"};
-	const char *outId;
-	const char *outName;
+	const QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
+	QDir().mkpath(dir);
 	obs_data_t *os = obs_data_create();
-	if (i == S_REC) {
-		outId = outputRegistered("mp4_output") ? "mp4_output" : "ffmpeg_muxer";
-		outName = "AutoReplay Recording";
-		obs_data_set_string(os, "path", U8(sl.path));
-	} else {
-		QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
-		QDir().mkpath(dir);
-		outId = "replay_buffer";
-		outName = i == S_MAIN ? "AutoReplay Output" : "AutoReplay Quick Clip";
-		obs_data_set_int(os, "max_time_sec", i == S_MAIN ? cfg_.replay_seconds : cfg_.quick_seconds);
-		obs_data_set_int(os, "max_size_mb", cfg_.replay_max_mb);
-		obs_data_set_string(os, "directory", U8(dir));
-		obs_data_set_string(os, "format",
-				    i == S_MAIN ? "Replay %CCYY-%MM-%DD %hh-%mm-%ss" : "Clip %CCYY-%MM-%DD %hh-%mm-%ss");
-		obs_data_set_string(os, "extension", "mp4");
-		obs_data_set_bool(os, "allow_spaces", true);
-	}
-	ar_log("starting %s: %s (output=%s)", LABEL[i], U8(why), outId);
-	sl.out = obs_output_create(outId, outName, os, nullptr);
+	obs_data_set_int(os, "max_time_sec", cfg_.replay_seconds);
+	obs_data_set_int(os, "max_size_mb", cfg_.replay_max_mb);
+	obs_data_set_string(os, "directory", U8(dir));
+	obs_data_set_string(os, "format", "Replay %CCYY-%MM-%DD %hh-%mm-%ss");
+	obs_data_set_string(os, "extension", "mp4");
+	obs_data_set_bool(os, "allow_spaces", true);
+	ar_log("starting instant replay: %s", U8(why));
+	replay_.out = obs_output_create("replay_buffer", "AutoReplay Output", os, nullptr);
 	obs_data_release(os);
-	if (!sl.out) {
-		ar_warn("failed to create output %s", outId);
-		destroySlot(i);
+	if (!replay_.out) {
+		ar_warn("failed to create the replay output");
+		destroyOutput();
 		return false;
 	}
-	obs_output_set_video_encoder(sl.out, venc_);
+	obs_output_set_video_encoder(replay_.out, venc_);
 	for (int t = 0; t < enc_tracks_; t++)
-		obs_output_set_audio_encoder(sl.out, aenc_[t], (size_t)t);
+		obs_output_set_audio_encoder(replay_.out, aenc_[t], (size_t)t);
 
-	sl.gen++;
-	sl.sig.reset(new SigCtx{sl.gen, i, sl.out});
-	signal_handler_t *sh = obs_output_get_signal_handler(sl.out);
-	signal_handler_connect(sh, "start", &Controller::outStartCb, sl.sig.get());
-	signal_handler_connect(sh, "stop", &Controller::outStopCb, sl.sig.get());
-	if (i != S_REC)
-		signal_handler_connect(sh, "saved", &Controller::outSavedCb, sl.sig.get());
+	replay_.gen++;
+	replay_.sig.reset(new SigCtx{replay_.gen, replay_.out});
+	signal_handler_t *sh = obs_output_get_signal_handler(replay_.out);
+	signal_handler_connect(sh, "start", &Controller::outStartCb, replay_.sig.get());
+	signal_handler_connect(sh, "stop", &Controller::outStopCb, replay_.sig.get());
+	signal_handler_connect(sh, "saved", &Controller::outSavedCb, replay_.sig.get());
 
 	// Set before starting: the "start" signal may be delivered synchronously on this thread.
-	sl.st = State::Starting;
-	ar_log("%s state: Stopped -> Starting", LABEL[i]);
-	if (!obs_output_start(sl.out)) {
-		const char *e = obs_output_get_last_error(sl.out);
-		ar_warn("obs_output_start failed (%s): %s", LABEL[i], e ? e : "(no error)");
+	replay_.st = State::Starting;
+	ar_log("instant replay: Stopped -> Starting");
+	if (!obs_output_start(replay_.out)) {
+		const char *e = obs_output_get_last_error(replay_.out);
+		ar_warn("obs_output_start failed: %s", e ? e : "(no error)");
 		QString err = QString::fromUtf8(e ? e : "");
-		destroySlot(i);
-		fail(i == S_REC ? "Recording failed to start" : "Instant replay failed to start", err);
+		destroyOutput();
+		fail("Instant replay failed to start", err);
 		return false;
 	}
 	return true;
 }
 
-void Controller::destroySlot(int i)
+void Controller::destroyOutput()
 {
-	OutSlot &sl = slots_[i];
-	sl.gen++; // any queued/in-flight event from the old output is now stale
-	if (sl.out) {
-		signal_handler_t *sh = obs_output_get_signal_handler(sl.out);
-		if (sh && sl.sig) {
-			signal_handler_disconnect(sh, "start", &Controller::outStartCb, sl.sig.get());
-			signal_handler_disconnect(sh, "stop", &Controller::outStopCb, sl.sig.get());
-			if (i != S_REC)
-				signal_handler_disconnect(sh, "saved", &Controller::outSavedCb, sl.sig.get());
+	replay_.gen++; // any queued/in-flight event from the old output is now stale
+	if (replay_.out) {
+		signal_handler_t *sh = obs_output_get_signal_handler(replay_.out);
+		if (sh && replay_.sig) {
+			signal_handler_disconnect(sh, "start", &Controller::outStartCb, replay_.sig.get());
+			signal_handler_disconnect(sh, "stop", &Controller::outStopCb, replay_.sig.get());
+			signal_handler_disconnect(sh, "saved", &Controller::outSavedCb, replay_.sig.get());
 		}
-		obs_output_release(sl.out);
-		sl.out = nullptr;
+		obs_output_release(replay_.out);
+		replay_.out = nullptr;
 	}
-	sl.sig.reset();
-	sl.st = State::Stopped;
+	replay_.sig.reset();
+	replay_.st = State::Stopped;
 	releaseEncodersIfIdle();
 }
 
@@ -1325,32 +1303,19 @@ void Controller::startReplay(const QString &why)
 		fail("Instant replay failed to start", "Could not create encoders");
 		return;
 	}
-	if (!createAndStart(S_MAIN, why)) {
-		notifyStatus();
-		return;
-	}
-	if (cfg_.quick_enabled)
-		createAndStart(S_QUICK, why);
-	notifyStatus();
-}
-
-void Controller::stopSlot(int i, const QString &why)
-{
-	OutSlot &sl = slots_[i];
-	if (!sl.out || !slotOn(i))
-		return;
-	static const char *LABEL[] = {"instant replay", "quick clip", "recording"};
-	ar_log("stopping %s: %s", LABEL[i], U8(why));
-	sl.st = State::Stopping;
-	obs_output_stop(sl.out);
-	wd_[i].start(i == S_REC ? 30000 : 10000);
+	createAndStart(why);
 	notifyStatus();
 }
 
 void Controller::stopReplay(const QString &why)
 {
-	stopSlot(S_MAIN, why);
-	stopSlot(S_QUICK, why);
+	if (!replay_.out || !outputOn())
+		return;
+	ar_log("stopping instant replay: %s", U8(why));
+	replay_.st = State::Stopping;
+	obs_output_stop(replay_.out);
+	stop_timer_.start(10000);
+	notifyStatus();
 }
 
 void Controller::requestRestart(const QString &why)
@@ -1361,113 +1326,32 @@ void Controller::requestRestart(const QString &why)
 	stopReplay(why);
 }
 
-void Controller::startRecording()
+void Controller::onOutputStarted(int gen)
 {
-	if (shut_ || recordingBusy())
+	if (shut_ || gen != replay_.gen || replay_.st != State::Starting)
 		return;
-	if (after_stop_) {
-		fail("Recording not started", "A canvas change is pending");
-		return;
-	}
-	QString name = currentGameName();
-	bool mp4 = outputRegistered("mp4_output");
-	if (!mp4)
-		ar_warn("mp4_output not registered, falling back to ffmpeg_muxer (.mkv)");
-	// the length is not known yet; {len} is filled in by a rename once the recording stops
-	// Snapshot the naming now: the final rename at stop must not follow settings changed meanwhile.
-	slots_[S_REC].names = patterns();
-	slots_[S_REC].nameCtx = nameContext("Recording", name, QDateTime::currentDateTime(), -1);
-	slots_[S_REC].path = libraryPath(slots_[S_REC].names, slots_[S_REC].nameCtx, mp4 ? "mp4" : "mkv", true);
-	if (!ensureEncoders()) {
-		fail("Recording failed to start", "Could not create encoders");
-		return;
-	}
-	createAndStart(S_REC, "manual: " + slots_[S_REC].path);
+	replay_.st = State::Active;
+	replay_.started = time(nullptr);
+	ar_log("instant replay: Starting -> Active");
 	notifyStatus();
 }
 
-void Controller::onOutputStarted(int i, int gen)
+void Controller::onOutputStopped(int gen, int code, const QString &err)
 {
-	OutSlot &sl = slots_[i];
-	if (shut_ || gen != sl.gen || sl.st != State::Starting)
+	if (shut_ || gen != replay_.gen)
 		return;
-	sl.st = State::Active;
-	sl.started = time(nullptr);
-	ar_log("output %d: Starting -> Active", i);
-	notifyStatus();
-}
-
-void Controller::onOutputStopped(int i, int gen, int code, const QString &err)
-{
-	OutSlot &sl = slots_[i];
-	if (shut_ || gen != sl.gen)
-		return;
-	wd_[i].stop();
-	State prev = sl.st;
-	ar_log("output %d stopped (code=%d err=\"%s\", was %s)", i, code, U8(err), stateName((int)prev));
-	if (i == S_MAIN)
-		logPerf("replay stopped");
-	time_t started = sl.started;
-	sl.started = 0;
-	destroySlot(i);
-	ar_log("output %d state: %s -> Stopped", i, stateName((int)prev));
-	if (i == S_REC) {
-		if (code != 0) {
-			ar_warn("recording stopped with error");
-			fail("Recording error", err);
-		} else {
-			const OutSlot &r = slots_[S_REC];
-			const QString path = r.path;
-			const int len = started ? (int)(time(nullptr) - started) : -1;
-			last_rec_ = path;
-			auto finish = [this, len](const QString &final) {
-				if (shut_)
-					return;
-				last_rec_ = final;
-				ar_log("recording saved: %s (%ds)", U8(final), qMax(0, len));
-				showSavedInStatusBar("Recording", final);
-			};
-			// {len} is only known now: expand once and move off the UI thread
-			if (Naming::usesToken(r.names.folder, "len") || Naming::usesToken(r.names.file, "len")) {
-				Naming::NameContext ctx = r.nameCtx;
-				ctx.lenSec = len;
-				Naming::Result res = Naming::expand(r.names.folder, r.names.file, ctx);
-				QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
-				for (const QString &f : res.folders)
-					dir += "/" + f;
-				QString ext = QFileInfo(path).suffix();
-				moveAsyncToDir(path, dir, res.file, ext.isEmpty() ? QStringLiteral("mp4") : ext, finish);
-			} else {
-				finish(path);
-			}
-		}
-	} else if (code != 0 && prev != State::Stopping) {
-		ar_warn("replay output stopped with error");
+	stop_timer_.stop();
+	const State prev = replay_.st;
+	ar_log("instant replay: %s -> Stopped (code=%d err=\"%s\")", stateName((int)prev), code, U8(err));
+	logPerf("replay stopped");
+	replay_.started = 0;
+	destroyOutput();
+	if (code != 0 && prev != State::Stopping)
 		fail("Instant replay stopped", err);
-	}
-	afterSlotStopped();
-}
-
-void Controller::afterSlotStopped()
-{
-	if (!recordingBusy() && pending_enc_) {
-		pending_enc_ = false;
-		if (replayBusy()) {
-			ar_log("recording stopped: applying pending encoder changes");
-			requestRestart("pending encoder changes");
-		}
-	}
-	if (!replayBusy()) {
-		if (!anyOut() && after_stop_) {
-			auto f = std::move(after_stop_);
-			after_stop_ = nullptr;
-			f();
-		}
-		if (restart_after_stop_) {
-			restart_after_stop_ = false;
-			startReplay("restart after settings change");
-		}
-	}
+	if (after_stop_)
+		std::exchange(after_stop_, nullptr)();
+	if (std::exchange(restart_after_stop_, false))
+		startReplay("restart after settings change");
 	notifyStatus();
 }
 
@@ -1483,6 +1367,13 @@ void Controller::toggleBuffer(const char *why)
 	}
 }
 
+void Controller::showClipPopup(const QString &game, int seconds)
+{
+	Overlay::notify(Overlay::Kind::Clip, "Replay saved", game,
+			QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QLatin1Char('0')));
+	FrameGrab::grab(Overlay::pictureSize(), [](const QImage &img) { Overlay::setPicture(img); });
+}
+
 static bool callSave(obs_output_t *out)
 {
 	proc_handler_t *ph = obs_output_get_proc_handler(out);
@@ -1494,84 +1385,25 @@ static bool callSave(obs_output_t *out)
 
 void Controller::saveReplay(const char *why)
 {
-	if (slots_[S_MAIN].st == State::Active && slots_[S_MAIN].out) {
-		bool ok = callSave(slots_[S_MAIN].out);
+	if (replay_.st == State::Active && replay_.out) {
+		bool ok = callSave(replay_.out);
 		ar_log("%s: save replay%s", why, ok ? "" : " (proc call failed)");
-		if (!ok)
+		if (!ok) {
 			fail("Could not save replay");
+			return;
+		}
+		// Writing the file can take a second or more: answer right away. If it does fail, fail() corrects the pop-up.
+		showClipPopup(clipName(cfg_.replay_seconds), bufferedSeconds());
+		Sound::play(cfg_.notify_sound, cfg_.notify_volume, true);
+		save_timer_.start();
 	} else {
 		ar_warn("%s: save replay ignored, instant replay is not active", why);
 		fail("Instant replay is not active");
 	}
 }
 
-void Controller::saveQuick(const char *why)
-{
-	if (slots_[S_QUICK].st == State::Active && slots_[S_QUICK].out) {
-		bool ok = callSave(slots_[S_QUICK].out);
-		ar_log("%s: save quick clip%s", why, ok ? "" : " (proc call failed)");
-		if (!ok)
-			fail("Could not save quick clip");
-	} else {
-		ar_warn("%s: quick clip ignored, quick clip buffer is not active", why);
-		fail("Quick clip is not active");
-	}
-}
-
-void Controller::toggleRecording()
-{
-	if (recordingOn()) {
-		ar_log("hotkey: stop recording");
-		stopSlot(S_REC, "manual toggle");
-	} else if (!recordingBusy()) {
-		ar_log("hotkey: start recording");
-		startRecording();
-	} else {
-		ar_log("recording toggle ignored: output is busy");
-	}
-}
-
-void Controller::takeScreenshot()
-{
-	screenshot_pending_ = true;
-	screenshot_req_ms_ = QDateTime::currentMSecsSinceEpoch();
-	obs_frontend_take_screenshot();
-}
-
-void Controller::onScreenshotTaken()
-{
-	if (!screenshot_pending_)
-		return;
-	screenshot_pending_ = false;
-	if (QDateTime::currentMSecsSinceEpoch() - screenshot_req_ms_ > 10000)
-		return;
-	char *p = obs_frontend_get_last_screenshot();
-	QString path = p ? QDir::toNativeSeparators(QString::fromUtf8(p)) : QString();
-	bfree(p);
-	if (path.isEmpty()) {
-		fail("Screenshot failed");
-		return;
-	}
-	QString name = currentGameName();
-	// Expand once; mkpath + unique name check + move all run off the UI thread on filePool().
-	Naming::Result res = Naming::expand(cfg_.name_folder, cfg_.name_file,
-					    nameContext("Screenshot", name, QDateTime::currentDateTime(), -1));
-	QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
-	for (const QString &f : res.folders)
-		dir += "/" + f;
-	QString ext = QFileInfo(path).suffix();
-	const QString sound = cfg_.notify_sound;
-	const int volume = cfg_.notify_volume;
-	auto finish = [sound, volume](const QString &final) {
-		Sound::play(sound, volume, true);
-		ar_log("screenshot saved: %s", U8(final));
-		showSavedInStatusBar("Screenshot", final);
-	};
-	moveAsyncToDir(path, dir, res.file, ext.isEmpty() ? QStringLiteral("png") : ext, finish);
-}
-
 // Same wording and duration as OBS's own "Recording saved to '...'" status bar message.
-static void showSavedInStatusBar(const char *what, const QString &path)
+static void showSavedInStatusBar(const QString &path)
 {
 	if (path.isEmpty())
 		return;
@@ -1581,7 +1413,7 @@ static void showSavedInStatusBar(const char *what, const QString &path)
 		return;
 	// OBSBasicStatusBar hides QStatusBar::showMessage with its own (non-virtual) slot that writes to its
 	// message label, so call it through the meta-object; fall back to the plain QStatusBar one.
-	QString msg = QString("%1 saved to '%2'").arg(what, QDir::fromNativeSeparators(path));
+	QString msg = QString("Replay saved to '%1'").arg(QDir::fromNativeSeparators(path));
 	if (!QMetaObject::invokeMethod(sb, "showMessage", Q_ARG(QString, msg), Q_ARG(int, 10000)))
 		sb->showMessage(msg, 10000);
 }
@@ -1595,19 +1427,7 @@ QString Controller::clipName(int seconds) const
 	return QStringLiteral("Desktop");
 }
 
-// The library path a freshly written file belongs at (folders created, free name picked), or the file itself
-// when it is already there.
-QString Controller::libraryTarget(const Naming::Patterns &p, const QString &path, const Naming::NameContext &ctx) const
-{
-	QString ext = QFileInfo(path).suffix();
-	if (ext.isEmpty())
-		ext = "mp4";
-	if (libraryPath(p, ctx, ext, false).compare(path, Qt::CaseInsensitive) == 0)
-		return path;
-	return libraryPath(p, ctx, ext, true);
-}
-
-void Controller::onReplaySaved(int slot, const QString &rawPath)
+void Controller::onReplaySaved(const QString &rawPath)
 {
 	if (shut_)
 		return;
@@ -1617,30 +1437,27 @@ void Controller::onReplaySaved(int slot, const QString &rawPath)
 		return;
 	}
 	QString path = QDir::toNativeSeparators(rawPath);
-	Sound::play(cfg_.notify_sound, cfg_.notify_volume, true);
-	int secs = slot == S_MAIN ? cfg_.replay_seconds : cfg_.quick_seconds;
+	int secs = cfg_.replay_seconds;
 	QString name = clipName(secs);
-	int started = slots_[slot].started ? (int)(time(nullptr) - slots_[slot].started) : secs;
+	int started = replay_.started ? (int)(time(nullptr) - replay_.started) : secs;
 	int len = qMax(0, qMin(secs, started));
 	// Expand once; mkpath + unique name check + move all run off the UI thread on filePool().
 	Naming::Result res = Naming::expand(cfg_.name_folder, cfg_.name_file,
-					    nameContext(slot == S_QUICK ? "Clip" : "Replay", name, QDateTime::currentDateTime(), len));
+					    nameContext(name, QDateTime::currentDateTime(), len));
 	QString dir = QDir::fromNativeSeparators(cfg_.output_dir);
 	for (const QString &f : res.folders)
 		dir += "/" + f;
 	QString ext = QFileInfo(path).suffix();
 	// The move can copy across drives, so it runs off the UI thread; the toast and last_clip_ follow it.
-	auto finish = [this, slot, len](const QString &final) {
+	auto finish = [this, len](const QString &final) {
 		if (shut_)
 			return;
 		last_clip_ = final;
+		problem_.clear();
 		ar_log("saved: %s", U8(final));
-		// "Saved the last 20 s" / "5 min" / "4 min 32 s" (same wording as the settings page)
-		QString lens = len < 60 ? QString("%1 s").arg(len)
-			       : len % 60 == 0 ? QString("%1 min").arg(len / 60)
-					       : QString("%1 min %2 s").arg(len / 60).arg(len % 60);
-		Overlay::notify(Overlay::Kind::Clip, "Saved the last " + lens);
-		showSavedInStatusBar(slot == S_QUICK ? "Quick clip" : "Replay", final);
+		clip_bytes_per_sec_ = len > 0 ? (double)QFileInfo(final).size() / len : 0.0;
+		save_timer_.stop();
+		showSavedInStatusBar(final);
 		notifyStatus();
 	};
 	moveAsyncToDir(path, dir, res.file, ext.isEmpty() ? QStringLiteral("mp4") : ext, finish);
@@ -1861,7 +1678,9 @@ void Controller::applySystemSettings()
 	}
 	if (overlay_ready_) {
 		Overlay::setEnabled(cfg_.overlay_enabled);
-		Overlay::setCorner((Overlay::Corner)qBound(0, cfg_.overlay_corner, 3));
+		Overlay::setCorner((Overlay::Corner)cfg_.overlay_corner);
+		Overlay::setStyle(Overlay::styleFromId(cfg_.overlay_style));
+		Overlay::setSeconds(cfg_.overlay_seconds);
 	}
 }
 
@@ -1882,7 +1701,7 @@ Controller::PerfSnap Controller::perfSnapshot() const
 		s.skipped = video_output_get_skipped_frames(v);
 		s.vtotal = video_output_get_total_frames(v);
 	}
-	if (obs_output_t *o = slots_[S_MAIN].out) {
+	if (obs_output_t *o = replay_.out) {
 		s.hasOut = true;
 		s.dropped = obs_output_get_frames_dropped(o);
 		s.ototal = obs_output_get_total_frames(o);
@@ -2269,17 +2088,9 @@ void Controller::applyConfig(const Config &c)
 		setup(); // rebuilds game detection and, for the AutoReplay scene, the scene itself
 	}
 	if (setup_done_) {
-		bool encDiff = old.encoderParamsDiffer(c);
-		bool outDiff = old.outputParamsDiffer(c);
-		if (!recordingBusy())
-			pending_enc_ = false;
-		if (recordingBusy() && encDiff) {
-			// Everything stays as-is until the recording stops.
-			pending_enc_ = true;
-			ar_log("encoder changes pending: apply when the recording stops");
-		} else if (outDiff && replayBusy()) {
+		const bool outDiff = old.outputParamsDiffer(c);
+		if (outDiff && replayBusy())
 			requestRestart("settings changed");
-		}
 		applyAudioRouting(); // masks/inputs apply live; track count changes restart via outDiff
 		bool trig = old.start_trigger != c.start_trigger || old.capture_mode != c.capture_mode ||
 			    old.scene_mode != c.scene_mode ||
@@ -2290,50 +2101,6 @@ void Controller::applyConfig(const Config &c)
 			applyTrigger("settings changed", true);
 	}
 	notifyStatus();
-}
-
-QString Controller::stateText() const
-{
-	switch (state()) {
-	case State::Active:
-		return cfg_.quick_enabled && slots_[S_QUICK].st == State::Active ? "ON (replay buffer + quick clip active)"
-										  : "ON (replay buffer active)";
-	case State::Starting:
-		return "Starting...";
-	case State::Stopping:
-		return "Stopping...";
-	case State::RestartPending:
-		return "Restarting...";
-	default:
-		return "OFF";
-	}
-}
-
-QString Controller::recordingText() const
-{
-	const OutSlot &r = slots_[S_REC];
-	switch (r.st) {
-	case State::Starting:
-		return "Starting...";
-	case State::Stopping:
-		return "Finalizing file...";
-	case State::Active: {
-		int s = r.started ? (int)(time(nullptr) - r.started) : 0;
-		return QString("Recording %1:%2:%3")
-			.arg(s / 3600)
-			.arg((s / 60) % 60, 2, 10, QChar('0'))
-			.arg(s % 60, 2, 10, QChar('0'));
-	}
-	default:
-		return "Not recording";
-	}
-}
-
-QString Controller::pendingNotice() const
-{
-	if (pending_enc_ && recordingBusy())
-		return "Pending: encoder/audio changes apply when the recording stops";
-	return QString();
 }
 
 QString Controller::sceneNotice() const
@@ -2354,8 +2121,6 @@ QString Controller::setCanvasToMonitor(int fps)
 	if (obs_frontend_streaming_active() || obs_frontend_recording_active() || obs_frontend_virtualcam_active() ||
 	    obs_frontend_replay_buffer_active())
 		return "Another output (stream, recording, virtual camera or OBS replay buffer) is active. Stop it first.";
-	if (recordingBusy())
-		return "An AutoReplay recording is running. Stop it first.";
 	int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
 	if (w <= 0 || h <= 0)
 		return "Could not determine monitor resolution.";
@@ -2389,7 +2154,7 @@ QString Controller::setCanvasToMonitor(int fps)
 		after_stop_ = doit;
 		restart_after_stop_ = true;
 		stopReplay("canvas change");
-		ar_log("canvas change deferred until the replay outputs have stopped");
+		ar_log("canvas change deferred until the replay has stopped");
 	}
 	return QString();
 }

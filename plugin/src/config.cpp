@@ -1,6 +1,9 @@
 #include "config.hpp"
+#include "overlay.hpp"
+#include "sound.hpp"
 #include "common.hpp"
 #include "naming.hpp"
+#include "voice.hpp"
 #include <QDir>
 
 QString Config::defaultExcluded()
@@ -36,7 +39,7 @@ bool Config::encoderParamsDiffer(const Config &o) const
 bool Config::outputParamsDiffer(const Config &o) const
 {
 	return encoderParamsDiffer(o) || replay_seconds != o.replay_seconds || replay_max_mb != o.replay_max_mb ||
-	       output_dir != o.output_dir || quick_enabled != o.quick_enabled || quick_seconds != o.quick_seconds;
+	       output_dir != o.output_dir;
 }
 
 QString configFilePath()
@@ -165,25 +168,24 @@ void loadConfig(Config &c, obs_data_t *d)
 	obs_data_set_default_bool(d, "switch_scene", true);
 	obs_data_set_default_string(d, "monitor_id", "");
 	obs_data_set_default_string(d, "scene_mode", "plugin");
-	obs_data_set_default_bool(d, "quick_enabled", true);
-	obs_data_set_default_int(d, "quick_seconds", 30);
 	obs_data_set_default_bool(d, "separate_audio_tracks", true); // legacy, migration only
 	obs_data_set_default_bool(d, "record_mic", true);            // legacy, migration only
 	obs_data_set_default_string(d, "rate_mode", "cqp");
 	obs_data_set_default_int(d, "target_mbps", 50);
 	obs_data_set_default_int(d, "max_mbps", 80);
-	obs_data_set_default_string(d, "nvenc_preset", "p4");
+	obs_data_set_default_string(d, "nvenc_preset", "p3");
 	obs_data_set_default_string(d, "output_scale", "canvas");
 	obs_data_set_default_string(d, "process_priority", "above_normal");
 	obs_data_set_default_bool(d, "clean_windows_shutdown", true);
 	obs_data_set_default_bool(d, "overlay_enabled", true);
 	obs_data_set_default_int(d, "overlay_corner", 1);
+	obs_data_set_default_string(d, "overlay_style", "picture");
+	obs_data_set_default_int(d, "overlay_seconds", 3);
 	obs_data_set_default_bool(d, "voice_enabled", false);
 	obs_data_set_default_string(d, "voice_phrases", "obs clip that");
-	obs_data_set_default_string(d, "voice_sensitivity", "medium");
 	obs_data_set_default_int(d, "voice_cooldown_sec", 3);
 	obs_data_set_default_string(d, "voice_mic", "");
-	obs_data_set_default_string(d, "notify_sound", "chime");
+	obs_data_set_default_string(d, "notify_sound", "tick");
 	obs_data_set_default_int(d, "notify_volume", 70);
 
 	c.start_trigger = QString::fromUtf8(obs_data_get_string(d, "start_trigger"));
@@ -196,8 +198,8 @@ void loadConfig(Config &c, obs_data_t *d)
 	c.notify_sound = QString::fromUtf8(obs_data_get_string(d, "notify_sound"));
 	if (!obs_data_has_user_value(d, "notify_sound") && !saveSound)
 		c.notify_sound = "off"; // an old config (from before notify_sound existed) that had sound switched off
-	if (!QStringList{"chime", "pop", "system", "off"}.contains(c.notify_sound))
-		c.notify_sound = "chime";
+	if (!Sound::known(c.notify_sound))
+		c.notify_sound = "tick"; // also replaces the earlier "chime" and "pop"
 	c.notify_volume = qBound(0, (int)obs_data_get_int(d, "notify_volume"), 100);
 	c.replay_seconds = (int)obs_data_get_int(d, "replay_seconds");
 	c.replay_max_mb = (int)obs_data_get_int(d, "replay_max_mb");
@@ -209,8 +211,6 @@ void loadConfig(Config &c, obs_data_t *d)
 	c.scene_mode = QString::fromUtf8(obs_data_get_string(d, "scene_mode"));
 	if (c.scene_mode != "plugin" && c.scene_mode != "own")
 		c.scene_mode = "plugin";
-	c.quick_enabled = obs_data_get_bool(d, "quick_enabled");
-	c.quick_seconds = qBound(5, (int)obs_data_get_int(d, "quick_seconds"), 600);
 	loadAudio(c, d);
 	c.rate_mode = QString::fromUtf8(obs_data_get_string(d, "rate_mode"));
 	if (c.rate_mode != "cqp" && c.rate_mode != "vbr")
@@ -221,7 +221,7 @@ void loadConfig(Config &c, obs_data_t *d)
 		c.max_mbps = c.target_mbps;
 	c.nvenc_preset = QString::fromUtf8(obs_data_get_string(d, "nvenc_preset"));
 	if (!QStringList{"p1", "p2", "p3", "p4", "p5", "p6", "p7"}.contains(c.nvenc_preset))
-		c.nvenc_preset = "p4";
+		c.nvenc_preset = "p3";
 	if (obs_data_get_int(d, "preset_rev") < 2 && c.rate_mode == "cqp") {
 		// 1.4.0 moved the quality presets to faster NVENC presets with the same image quality
 		// (Balanced p4 -> p3, High p5 -> p4, Ultra p6 -> p4); configs on one of the old presets follow them
@@ -230,6 +230,11 @@ void loadConfig(Config &c, obs_data_t *d)
 		else if ((c.quality == 20 && c.nvenc_preset == "p5") || (c.quality == 16 && c.nvenc_preset == "p6"))
 			c.nvenc_preset = "p4";
 	}
+	// High and Ultra use p3 as well. On 1080p60 gameplay it needs 31 % less of the video engine than p4, for
+	// the same VMAF and file size.
+	if (obs_data_get_int(d, "preset_rev") < 3 && c.rate_mode == "cqp" && c.nvenc_preset == "p4" &&
+	    (c.quality == 20 || c.quality == 16))
+		c.nvenc_preset = "p3";
 	c.output_scale = QString::fromUtf8(obs_data_get_string(d, "output_scale"));
 	if (!QStringList{"canvas", "1080", "1440", "720"}.contains(c.output_scale))
 		c.output_scale = "canvas";
@@ -249,16 +254,21 @@ void loadConfig(Config &c, obs_data_t *d)
 	if (!QStringList{"normal", "above_normal", "high"}.contains(c.process_priority))
 		c.process_priority = "above_normal";
 	c.overlay_enabled = obs_data_get_bool(d, "overlay_enabled");
-	c.overlay_corner = qBound(0, (int)obs_data_get_int(d, "overlay_corner"), 3);
+	c.overlay_corner = qBound(0, (int)obs_data_get_int(d, "overlay_corner"), Overlay::kCorners - 1);
+	c.overlay_style = QString::fromUtf8(obs_data_get_string(d, "overlay_style"));
+	c.overlay_seconds = qBound(1, (int)obs_data_get_int(d, "overlay_seconds"), 10);
 	c.voice_enabled = obs_data_get_bool(d, "voice_enabled");
 	c.voice_phrases = QString::fromUtf8(obs_data_get_string(d, "voice_phrases")).trimmed();
 	if (c.voice_phrases.isEmpty())
 		c.voice_phrases = "obs clip that";
-	c.voice_sensitivity = QString::fromUtf8(obs_data_get_string(d, "voice_sensitivity"));
-	if (!QStringList{"low", "medium", "high"}.contains(c.voice_sensitivity))
-		c.voice_sensitivity = "medium";
+	c.voice_sensitivity = QString::fromUtf8(obs_data_get_string(d, "voice_level"));
+	if (!QStringList{"strict", "normal", "sensitive"}.contains(c.voice_sensitivity)) {
+		// up to 1.5 the setting was a confidence cut-off: "low" triggered most easily, "high" least
+		const QString old = QString::fromUtf8(obs_data_get_string(d, "voice_sensitivity"));
+		c.voice_sensitivity = old == "low" ? "sensitive" : old == "high" ? "strict" : "normal";
+	}
 	c.voice_cooldown_sec = qBound(1, (int)obs_data_get_int(d, "voice_cooldown_sec"), 30);
-	c.voice_mic = QString::fromUtf8(obs_data_get_string(d, "voice_mic"));
+	c.voice_mic = VoiceTrigger::migrateMicId(QString::fromUtf8(obs_data_get_string(d, "voice_mic")));
 	if (c.stop_grace_sec < 0)
 		c.stop_grace_sec = 0;
 	if (c.replay_seconds < 5)
@@ -286,14 +296,12 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_set_bool(d, "switch_scene", c.switch_scene);
 	obs_data_set_string(d, "monitor_id", U8(c.monitor_id));
 	obs_data_set_string(d, "scene_mode", U8(c.scene_mode));
-	obs_data_set_bool(d, "quick_enabled", c.quick_enabled);
-	obs_data_set_int(d, "quick_seconds", c.quick_seconds);
 	storeAudio(c, d);
 	obs_data_set_string(d, "rate_mode", U8(c.rate_mode));
 	obs_data_set_int(d, "target_mbps", c.target_mbps);
 	obs_data_set_int(d, "max_mbps", c.max_mbps);
 	obs_data_set_string(d, "nvenc_preset", U8(c.nvenc_preset));
-	obs_data_set_int(d, "preset_rev", 2);
+	obs_data_set_int(d, "preset_rev", 3);
 	obs_data_set_string(d, "output_scale", U8(c.output_scale));
 	obs_data_set_string(d, "name_folder", U8(c.name_folder));
 	obs_data_set_string(d, "name_file", U8(c.name_file));
@@ -304,9 +312,11 @@ void storeConfig(const Config &c, obs_data_t *d)
 	obs_data_set_bool(d, "clean_windows_shutdown", c.clean_windows_shutdown);
 	obs_data_set_bool(d, "overlay_enabled", c.overlay_enabled);
 	obs_data_set_int(d, "overlay_corner", c.overlay_corner);
+	obs_data_set_string(d, "overlay_style", U8(c.overlay_style));
+	obs_data_set_int(d, "overlay_seconds", c.overlay_seconds);
 	obs_data_set_bool(d, "voice_enabled", c.voice_enabled);
 	obs_data_set_string(d, "voice_phrases", U8(c.voice_phrases));
-	obs_data_set_string(d, "voice_sensitivity", U8(c.voice_sensitivity));
+	obs_data_set_string(d, "voice_level", U8(c.voice_sensitivity));
 	obs_data_set_int(d, "voice_cooldown_sec", c.voice_cooldown_sec);
 	obs_data_set_string(d, "voice_mic", U8(c.voice_mic));
 }

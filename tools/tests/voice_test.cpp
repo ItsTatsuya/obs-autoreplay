@@ -1,17 +1,19 @@
-// Voice trigger tests:
-//  1. recognition: Windows TTS speaks phrases into 16 kHz WAV files, which go through the plugin's exact SAPI
-//     grammar + confidence filter (VoiceTrigger::testWav).
-//  2. lifecycle: start / reconfigure / disable / shutdown, checked by the recognizer thread actually exiting.
-// Usage: voice_test.exe <scratch dir>
+// Voice trigger tests, on the exact gate + network the plugin uses live.
+//   voice_test.exe units|speech|lifecycle <scratch dir> <model dir>
+//       units: phrase -> subword units   speech: phrases spoken by Windows text-to-speech
+//       lifecycle: start / reconfigure / disable / shutdown on the real microphone
+//   voice_test.exe scan <model dir> <strict|normal|sensitive> <phrases> <file.wav>...
+//       lists every hit in 16 kHz mono recordings, with the CPU time it took
+//   voice_test.exe idle <model dir> <seconds>
+//       CPU time used while listening on the real microphone
 #include "../../plugin/src/voice.hpp"
 #include <windows.h>
 #include <sapi.h>
 #include <QDir>
-#include <QRegularExpression>
 #include <atomic>
+#include <cstdio>
 #include <functional>
 #include <mutex>
-#include <cstdio>
 
 static int g_fails = 0, g_checks = 0, g_skips = 0;
 #define CHECK(cond, ...)                                                                                         \
@@ -25,7 +27,17 @@ static int g_fails = 0, g_checks = 0, g_skips = 0;
 		}                                                                                                \
 	} while (0)
 
-static bool speakToWav(const QString &path, const wchar_t *text)
+using VoiceTrigger::Sensitivity;
+
+static double cpuSeconds()
+{
+	FILETIME c, e, k, u;
+	GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+	auto s = [](FILETIME f) { return (((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime) / 1e7; };
+	return s(k) + s(u);
+}
+
+static bool speakToWav(const QString &path, const wchar_t *text, long rate, bool female)
 {
 	ISpStream *stream = nullptr;
 	ISpVoice *voice = nullptr;
@@ -37,8 +49,12 @@ static bool speakToWav(const QString &path, const wchar_t *text)
 		hr = CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice, (void **)&voice);
 	if (SUCCEEDED(hr))
 		hr = voice->SetOutput(stream, TRUE);
-	if (SUCCEEDED(hr))
-		hr = voice->Speak(text, SPF_DEFAULT, nullptr);
+	if (SUCCEEDED(hr)) {
+		voice->SetRate(rate);
+		const std::wstring xml = std::wstring(L"<voice required=\"Gender=") + (female ? L"Female" : L"Male") + L"\">" +
+					 text + L"</voice>";
+		hr = voice->Speak(xml.c_str(), SPF_IS_XML, nullptr);
+	}
 	if (voice)
 		voice->Release();
 	if (stream) {
@@ -48,73 +64,93 @@ static bool speakToWav(const QString &path, const wchar_t *text)
 	return SUCCEEDED(hr);
 }
 
-static bool waitFor(int ms, const std::function<bool()> &pred)
+static bool waitFor(int ms, const std::function<bool()> &ok)
 {
-	for (int t = 0; t < ms; t += 20) {
-		if (pred())
+	const ULONGLONG end = GetTickCount64() + ms;
+	while (GetTickCount64() < end) {
+		if (ok())
 			return true;
 		Sleep(20);
 	}
-	return pred();
+	return ok();
 }
 
-static void recognitionTests(const QString &dir)
+static VoiceTrigger::Options options(const QString &model, const QString &phrases = "obs clip that")
 {
-	const QString yes = dir + "/voice_yes.wav", alt = dir + "/voice_alt.wav", no = dir + "/voice_no.wav";
-	if (!speakToWav(yes, L"obs clip that") || !speakToWav(alt, L"save replay") ||
-	    !speakToWav(no, L"the weather is lovely this afternoon in the garden")) {
-		printf("SKIP recognition: no text-to-speech voice installed\n");
-		g_skips++;
-		return;
-	}
-	const QString grammar = "obs clip that, save replay";
-	float conf = 0;
-	QString err;
-	QString m = VoiceTrigger::testWav(yes, grammar, 0.5f, &conf, &err);
-	if (m.isEmpty() && err.startsWith("SAPI error")) {
-		printf("SKIP recognition: no speech recognizer for this language (%s)\n", qPrintable(err));
-		g_skips++;
-		return;
-	}
-	printf("  'obs clip that' -> \"%s\" conf=%.2f\n", qPrintable(m), conf);
-	CHECK(m.compare("obs clip that", Qt::CaseInsensitive) == 0, "phrase 1 recognized (got \"%s\" %.2f %s)",
-	      qPrintable(m), conf, qPrintable(err));
-	m = VoiceTrigger::testWav(alt, grammar, 0.5f, &conf, &err);
-	printf("  'save replay'   -> \"%s\" conf=%.2f\n", qPrintable(m), conf);
-	CHECK(m.compare("save replay", Qt::CaseInsensitive) == 0, "phrase 2 recognized (got \"%s\" %.2f)",
-	      qPrintable(m), conf);
-	// medium sensitivity, as the plugin sets it
-	const float med = 0.50f;
-	m = VoiceTrigger::testWav(no, grammar, med, &conf, &err);
-	printf("  unrelated speech -> \"%s\" best conf=%.2f\n", qPrintable(m), conf);
-	CHECK(m.isEmpty(), "unrelated speech rejected at medium sensitivity (got \"%s\" %.2f)", qPrintable(m), conf);
-	m = VoiceTrigger::testWav(yes, grammar, 1.01f, &conf, &err);
-	CHECK(m.isEmpty(), "confidence above any score rejects");
+	VoiceTrigger::Options o;
+	o.enabled = true;
+	o.model_dir = model;
+	o.phrases = phrases;
+	return o;
+}
 
-	// the phrase inside other speech, and talk that only resembles it
-	struct Case {
-		const char *name;
-		const wchar_t *text;
-		bool expect;
+static void unitTests(const QString &model)
+{
+	// expected values come from the reference tokenizer (sentencepiece) on the model's own bpe.model
+	struct {
+		const char *phrase;
+		QStringList units;
 	} cases[] = {
-		{"after speech", L"oh my god did you see that, obs clip that", true},
-		{"before speech", L"obs clip that, that was insane", true},
-		{"mid sentence", L"wait wait obs clip that right now please", true},
-		{"spelled out", L"so yeah O B S clip that", true},
-		{"game chatter", L"go left, push them, I'm reloading, watch the flank", false},
-		{"similar words", L"oh this clip is fine, that was close", false},
-		{"other chatter", L"lol that was so bad, clip the replay later", false},
-		{"chatter 2", L"oh boy, slip back, cover me", false},
+		{"obs clip that", {"_O _B _S _C LI P _THAT", "_O B V IOUS _C LI P _THAT"}},
+		{"OBS CLIP THAT", {"_O _B _S _C LI P _THAT", "_O B V IOUS _C LI P _THAT"}},
+		{"Save replay", {"_SA VE _RE P LA Y"}},
+		{"GG", {"_G _G"}},
+		{"that's insane!", {"_THAT ' S _IN S AN E"}},
+		{"clip 30", {"_C LI P _THREE _ Z ER O"}},
 	};
-	for (const Case &c : cases) {
-		const QString wav = dir + "/voice_case.wav";
-		if (!speakToWav(wav, c.text))
-			continue;
-		m = VoiceTrigger::testWav(wav, "obs clip that", med, &conf, &err);
-		printf("  %-14s -> \"%s\" conf=%.2f\n", c.name, qPrintable(m), conf);
-		CHECK(m.isEmpty() != c.expect, "%s: %s (got \"%s\" %.2f)", c.name, c.expect ? "recognized" : "rejected",
-		      qPrintable(m), conf);
+	for (const auto &c : cases) {
+		QStringList got = VoiceTrigger::phraseUnits(c.phrase, model);
+		for (QString &g : got)
+			g.replace(QChar(0x2581), '_');
+		CHECK(got == c.units, "units of '%s': %s", c.phrase, qPrintable(got.join(" / ")));
 	}
+	CHECK(VoiceTrigger::phraseUnits(QString::fromUtf8("héllo"), model).isEmpty(), "non-English letters are refused");
+	CHECK(VoiceTrigger::phraseProblem("obs clip that, save my replay").isEmpty(), "good phrases have no warning");
+	CHECK(VoiceTrigger::phraseProblem("clip").contains("Short"), "a short phrase is warned about");
+	CHECK(VoiceTrigger::phraseProblem(QString::fromUtf8("héllo wörld again")).contains("Ignored"), "unusable phrase is named");
+	CHECK(!VoiceTrigger::phraseProblem(" , ").isEmpty(), "no phrase is reported");
+	CHECK(VoiceTrigger::migrateMicId("HKEY_LOCAL_MACHINE\\SOFTWARE\\X\\TokenEnums\\MMAudioIn\\{0.0.1.0}.{ab}") == "{0.0.1.0}.{ab}",
+	      "1.5 microphone id is migrated");
+	CHECK(VoiceTrigger::migrateMicId("{0.0.1.0}.{ab}") == "{0.0.1.0}.{ab}" && VoiceTrigger::migrateMicId("").isEmpty(),
+	      "new microphone ids are kept");
+	VoiceTrigger::Options bad = options("Z:/nowhere");
+	CHECK(VoiceTrigger::testWav("x.wav", bad).error.size() > 0, "a missing file is an error");
+}
+
+static void speechTests(const QString &dir, const QString &model)
+{
+	struct {
+		const wchar_t *text;
+		int hits;
+	} cases[] = {
+		{L"O B S clip that", 1},
+		{L"oh my god did you see that, O B S clip that", 1},
+		{L"O B S clip that, that was insane", 1},
+		{L"wait wait O B S clip that right now please", 1},
+		{L"save my replay", 1},
+		{L"go left, push them, I'm reloading, watch the flank", 0},
+		{L"oh this clip is fine, that was close", 0},
+		{L"lol that was so bad, clip the replay later", 0},
+		{L"oh boy, slip back, cover me", 0},
+		{L"he cannot go back after slam", 0},
+		{L"why did I clip that", 0},
+		{L"open O B S and check that", 0},
+		{L"obviously that's not going to work", 0},
+		{L"well, obviously he was behind me", 0},
+	};
+	const QString wav = dir + "/voice_case.wav";
+	const VoiceTrigger::Options o = options(model, "obs clip that, save my replay");
+	for (const auto &c : cases)
+		for (bool female : {false, true})
+			for (long rate : {-1L, 3L}) {
+				if (!speakToWav(wav, c.text, rate, female)) {
+					g_skips++;
+					continue;
+				}
+				const VoiceTrigger::WavResult r = VoiceTrigger::testWav(wav, o);
+				CHECK(r.error.isEmpty() && r.hits.size() == c.hits, "'%ls' (%s, rate %ld): %d hits %s", c.text,
+				      female ? "female" : "male", rate, (int)r.hits.size(), qPrintable(r.error));
+			}
 }
 
 static std::mutex g_hist_mtx;
@@ -128,127 +164,143 @@ static QStringList takeHistory()
 	return h;
 }
 
-// Opening the microphone (SetRecoState) can block for ~20 s on some machines and cannot be interrupted, so
-// "the thread is gone" is only checked with a generous timeout; the properties that matter to the user
-// (no Listening, no trigger after disabling, the UI thread never waits) are checked strictly.
-static void lifecycleTests()
+static bool listening()
 {
-	std::atomic<int> phrases{0};
+	return VoiceTrigger::statusText().startsWith("Listening");
+}
+
+static void lifecycleTests(const QString &model)
+{
 	auto onStatus = [](const QString &s) {
 		std::lock_guard<std::mutex> lk(g_hist_mtx);
 		g_hist << s;
 	};
-	auto onPhrase = [&](const QString &, float) { phrases++; };
-	VoiceTrigger::Options on;
-	on.enabled = true;
+	auto onPhrase = [](const QString &) {};
+	const VoiceTrigger::Options on = options(model);
 	VoiceTrigger::Options off = on;
 	off.enabled = false;
-	const int kExitMs = 40000;
+	const int kMs = 8000;
 
-	CHECK(VoiceTrigger::threadsAlive() == 0, "no thread before start");
-	VoiceTrigger::Options disabled = off;
-	VoiceTrigger::start(disabled, onPhrase, onStatus);
+	VoiceTrigger::start(off, onPhrase, onStatus);
 	CHECK(VoiceTrigger::threadsAlive() == 0, "starting disabled creates no thread");
-
+	if (VoiceTrigger::microphones().isEmpty()) {
+		printf("SKIP lifecycle: no microphone\n");
+		g_skips++;
+		return;
+	}
 	ULONGLONG t0 = GetTickCount64();
 	VoiceTrigger::start(on, onPhrase, onStatus);
 	CHECK(GetTickCount64() - t0 < 50, "start() returns immediately");
-	CHECK(VoiceTrigger::threadsAlive() == 1, "one thread while enabled");
-	const bool listening = waitFor(kExitMs, [] { return VoiceTrigger::statusText().startsWith("Listening"); });
-	printf("  status while enabled: %s\n", qPrintable(VoiceTrigger::statusText()));
-	CHECK(listening || VoiceTrigger::statusText().startsWith("No microphone"), "reaches Listening (or reports no mic)");
+	CHECK(waitFor(kMs, listening), "reaches Listening (%s)", qPrintable(VoiceTrigger::statusText()));
+	printf("  listening after %llu ms: %s\n", GetTickCount64() - t0, qPrintable(VoiceTrigger::statusText()));
 	QStringList h = takeHistory();
-	printf("  status history: %s\n", qPrintable(h.join(" -> ")));
 	CHECK(h.size() >= 2 && h.first().startsWith("Starting"), "reports Starting before Listening");
 
-	// reconfigure while running keeps a single worker
 	VoiceTrigger::Options other = on;
-	other.phrases = "save replay, clip it";
+	other.phrases = "save my replay";
 	VoiceTrigger::start(other, onPhrase, onStatus);
-	Sleep(300);
-	CHECK(VoiceTrigger::threadsAlive() == 1, "reconfigure reuses the thread (%d)", VoiceTrigger::threadsAlive());
-	waitFor(kExitMs, [] { return VoiceTrigger::statusText().startsWith("Listening"); });
+	CHECK(waitFor(kMs, [] { std::lock_guard<std::mutex> lk(g_hist_mtx); return g_hist.size() >= 2 && listening(); }),
+	      "listens again after a change");
+	CHECK(VoiceTrigger::threadsAlive() == 1, "a change reuses the thread (%d)", VoiceTrigger::threadsAlive());
+	other.phrases = QString::fromUtf8("ñ");
+	VoiceTrigger::start(other, onPhrase, onStatus);
+	CHECK(waitFor(kMs, [] { return VoiceTrigger::statusText() == "No usable phrase"; }), "unusable phrase is reported");
+	VoiceTrigger::start(on, onPhrase, onStatus);
+	CHECK(waitFor(kMs, listening), "recovers from an unusable phrase");
 
-	// the bug in Gemini's version: start() with enabled=false only set the status; the worker kept listening
 	takeHistory();
 	t0 = GetTickCount64();
 	VoiceTrigger::start(off, onPhrase, onStatus);
 	CHECK(GetTickCount64() - t0 < 50, "disabling never blocks the UI thread");
 	CHECK(VoiceTrigger::statusText() == "Off", "status Off right after disabling");
-	CHECK(waitFor(kExitMs, [] { return VoiceTrigger::threadsAlive() == 0; }), "worker exits after disabling (%d alive)",
-	      VoiceTrigger::threadsAlive());
+	CHECK(waitFor(kMs, [] { return VoiceTrigger::threadsAlive() == 0; }), "worker exits after disabling");
 	h = takeHistory();
-	CHECK(h == QStringList{"Off"}, "no status from the stopped worker after disabling (%s)", qPrintable(h.join(",")));
+	CHECK(h == QStringList{"Off"}, "no status from the stopped worker (%s)", qPrintable(h.join(",")));
 
-	// rapid toggling: non-blocking, the stale workers never report, and they all finish
 	t0 = GetTickCount64();
 	for (int i = 0; i < 25; i++) {
 		VoiceTrigger::start(on, onPhrase, onStatus);
 		VoiceTrigger::start(off, onPhrase, onStatus);
 	}
-	const ULONGLONG spent = GetTickCount64() - t0;
-	CHECK(spent < 200, "50 start/stop calls are non-blocking (%llu ms)", spent);
-	CHECK(VoiceTrigger::statusText() == "Off", "Off after toggling ends disabled");
-	CHECK(waitFor(kExitMs, [] { return VoiceTrigger::threadsAlive() == 0; }), "all toggled workers finish (%d alive)",
-	      VoiceTrigger::threadsAlive());
+	CHECK(GetTickCount64() - t0 < 200, "50 start/stop calls are non-blocking");
+	CHECK(waitFor(kMs * 2, [] { return VoiceTrigger::threadsAlive() == 0; }), "all toggled workers finish");
 	h = takeHistory();
-	CHECK(h.filter(QRegularExpression("^Listening")).isEmpty(), "no stale worker ever reported Listening (%s)",
-	      qPrintable(h.join(",")));
-	CHECK(VoiceTrigger::statusText() == "Off", "still Off after the stale workers finished");
+	CHECK(h.filter("Listening").isEmpty() && VoiceTrigger::statusText() == "Off", "stale workers never report");
 
-	// shutdown is bounded even while the worker is still opening the microphone
-	VoiceTrigger::start(on, onPhrase, onStatus);
-	Sleep(100);
-	ULONGLONG s0 = GetTickCount64();
-	VoiceTrigger::stop(true);
-	ULONGLONG sd = GetTickCount64() - s0;
-	printf("  shutdown during startup took %llu ms\n", sd);
-	CHECK(sd < 1300, "shutdown during startup is bounded (%llu ms)", sd);
-	CHECK(VoiceTrigger::statusText() == "Off", "status Off after shutdown");
+	for (int warm : {30, 1500}) { // while loading, and while listening
+		VoiceTrigger::start(on, onPhrase, onStatus);
+		Sleep(warm);
+		t0 = GetTickCount64();
+		VoiceTrigger::stop(true);
+		const ULONGLONG ms = GetTickCount64() - t0;
+		CHECK(ms < 1700, "shutdown is bounded (%llu ms)", ms);
+		printf("  shutdown %d ms after start took %llu ms\n", warm, ms);
+		CHECK(waitFor(kMs, [] { return VoiceTrigger::threadsAlive() == 0; }), "thread finished");
+	}
 
-	// and fast once listening
-	waitFor(kExitMs, [] { return VoiceTrigger::threadsAlive() == 0; });
-	VoiceTrigger::start(on, onPhrase, onStatus);
-	waitFor(kExitMs, [] { return VoiceTrigger::statusText().startsWith("Listening"); });
-	s0 = GetTickCount64();
-	VoiceTrigger::stop(true);
-	sd = GetTickCount64() - s0;
-	printf("  shutdown while listening took %llu ms\n", sd);
-	CHECK(sd < 300, "shutdown while listening is fast (%llu ms)", sd);
-	CHECK(VoiceTrigger::threadsAlive() == 0, "thread finished within the shutdown wait");
-	CHECK(phrases == 0, "no phrase callbacks without speech");
-
-	// a chosen microphone, and one that is no longer connected
-	const QVector<VoiceTrigger::Microphone> mics = VoiceTrigger::microphones();
-	printf("  microphones: %d\n", (int)mics.size());
-	if (mics.isEmpty())
-		return;
+	const auto mics = VoiceTrigger::microphones();
 	VoiceTrigger::Options chosen = on;
 	chosen.mic_id = mics.first().id;
 	VoiceTrigger::start(chosen, onPhrase, onStatus);
-	waitFor(kExitMs, [] { return VoiceTrigger::statusText().startsWith("Listening"); });
-	QString st = VoiceTrigger::statusText();
-	printf("  chosen mic: %s\n", qPrintable(st));
-	CHECK(st == "Listening on " + mics.first().name, "listens on the chosen microphone (%s)", qPrintable(st));
-	VoiceTrigger::Options gone = on;
-	gone.mic_id = "HKEY_LOCAL_MACHINE\\no\\such\\microphone";
-	VoiceTrigger::start(gone, onPhrase, onStatus);
-	waitFor(kExitMs, [] { return VoiceTrigger::statusText().contains("not found"); });
-	st = VoiceTrigger::statusText();
-	printf("  missing mic: %s\n", qPrintable(st));
-	CHECK(st.startsWith("Listening") && st.contains("not found"), "falls back to the default microphone (%s)",
-	      qPrintable(st));
+	waitFor(kMs, listening);
+	CHECK(VoiceTrigger::statusText() == "Listening on " + mics.first().name, "listens on the chosen microphone (%s)",
+	      qPrintable(VoiceTrigger::statusText()));
+	chosen.mic_id = "{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}";
+	VoiceTrigger::start(chosen, onPhrase, onStatus);
+	CHECK(waitFor(kMs, [] { return VoiceTrigger::statusText().contains("not connected"); }),
+	      "falls back to the default microphone (%s)", qPrintable(VoiceTrigger::statusText()));
 	VoiceTrigger::stop(true);
-	CHECK(VoiceTrigger::threadsAlive() == 0, "thread finished after the microphone tests");
 }
 
 int main(int argc, char **argv)
 {
-	const QString dir = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QDir::tempPath();
+	SetConsoleOutputCP(CP_UTF8);
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-	recognitionTests(dir);
-	lifecycleTests();
+	auto arg = [&](int i) { return i < argc ? QString::fromLocal8Bit(argv[i]) : QString(); };
+	const QString mode = arg(1);
+	if (mode == "scan") {
+		VoiceTrigger::Options o = options(arg(2), arg(4));
+		o.sensitivity = arg(3) == "strict"      ? Sensitivity::Strict
+				: arg(3) == "sensitive" ? Sensitivity::Sensitive
+							: Sensitivity::Normal;
+		int files = 0, hits = 0;
+		double audio = 0, active = 0;
+		const double cpu0 = cpuSeconds();
+		for (int i = 5; i < argc; i++) {
+			const VoiceTrigger::WavResult r = VoiceTrigger::testWav(arg(i), o);
+			files++;
+			hits += (int)r.hits.size();
+			audio += r.seconds;
+			active += r.active_seconds;
+			QStringList at;
+			for (const auto &h : r.hits)
+				at << QString::number(h.at, 'f', 1);
+			if (!at.isEmpty() || !r.error.isEmpty())
+				printf("  %s: %s%s\n", qPrintable(arg(i)), qPrintable(at.join(" ")), qPrintable(r.error));
+		}
+		printf("%d files, %d hits, %.0f s audio, network awake %.0f %%, CPU %.2f %% of one core\n", files, hits, audio,
+		       100 * active / audio, 100 * (cpuSeconds() - cpu0) / audio);
+		return 0;
+	}
+	if (mode == "idle") {
+		VoiceTrigger::start(options(arg(2)), [](const QString &) {}, [](const QString &) {});
+		waitFor(20000, listening);
+		Sleep(1000);
+		const double c0 = cpuSeconds();
+		const ULONGLONG t0 = GetTickCount64();
+		Sleep(arg(3).toInt() * 1000);
+		printf("%s: CPU %.3f %% of one core\n", qPrintable(VoiceTrigger::statusText()),
+		       100 * (cpuSeconds() - c0) / ((GetTickCount64() - t0) / 1000.0));
+		VoiceTrigger::stop(true);
+		return 0;
+	}
+	if (mode == "units")
+		unitTests(arg(3));
+	else if (mode == "speech")
+		speechTests(arg(2), arg(3));
+	else
+		lifecycleTests(arg(3));
 	CoUninitialize();
-	printf("voice: %d checks, %d failures, %d skipped groups\n", g_checks, g_fails, g_skips);
+	printf("voice %s: %d checks, %d failures, %d skipped\n", qPrintable(mode), g_checks, g_fails, g_skips);
 	return g_fails ? 1 : 0;
 }

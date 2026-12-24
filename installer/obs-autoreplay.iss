@@ -33,7 +33,8 @@ Name: "autostart"; Description: "Start OBS automatically at Windows sign-in (min
 [Files]
 Source: "..\plugin\build\obs-autoreplay.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
 Source: "..\plugin\build\obs-autoreplay.pdb"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\plugin\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+; the build folder holds the strings from plugin\data plus the voice model
+Source: "..\plugin\build\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "register-task.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Tasks: autostart
 
 [Run]
